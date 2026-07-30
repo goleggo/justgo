@@ -31,6 +31,7 @@ type JustGoConfig struct {
 	Architecture  string `json:"architecture"`
 	MessageBroker string `json:"messageBroker"`
 	BrokerBackend string `json:"brokerBackend"`
+	UseWeb        bool   `json:"useWeb"`
 }
 
 func readTemplateContent(router, name string) (string, error) {
@@ -66,6 +67,23 @@ func readTemplateContent(router, name string) (string, error) {
 	return "", fmt.Errorf("template not found: %s (router: %s)", name, router)
 }
 
+// readStaticAsset resolves a non-templated static asset (e.g. vendored
+// third-party files like htmx.min.js) using the same local-then-embedded
+// lookup order as readTemplateContent, but returns raw bytes copied
+// verbatim instead of being parsed/executed as a Go template.
+func readStaticAsset(name string) ([]byte, error) {
+	localPath := filepath.Join("templates", name)
+	if content, err := os.ReadFile(localPath); err == nil {
+		return content, nil
+	}
+	embedPath := "templates/" + name
+	content, err := templatesFS.ReadFile(embedPath)
+	if err == nil {
+		return content, nil
+	}
+	return nil, fmt.Errorf("static asset not found: %s", name)
+}
+
 func loadProjectConfig(root string) (*JustGoConfig, error) {
 	configPath := filepath.Join(root, ".justgo.json")
 	content, err := os.ReadFile(configPath)
@@ -89,6 +107,7 @@ type ProjectConfig struct {
 	Architecture  string
 	MessageBroker string
 	BrokerBackend string
+	UseWeb        bool
 }
 
 type DomainConfig struct {
@@ -98,6 +117,26 @@ type DomainConfig struct {
 	DomainCamel string
 	DomainLower string
 	UseDB       bool
+	UseWeb      bool
+}
+
+// CompositeFromDomain carries one --from= source domain's template data for
+// a composite view (see CompositeViewConfig).
+type CompositeFromDomain struct {
+	Name     string // lowercase domain name, e.g. "billing"
+	Camel    string // e.g. "Billing"
+	ModelPkg string // aliased model import identifier, e.g. "billingModel"
+}
+
+// CompositeViewConfig carries template data for `justgo gen view <name>
+// --from=<domains>`: a lightweight package with no model/repository/usecase
+// of its own that composes several existing domains' usecases into one page.
+type CompositeViewConfig struct {
+	ProjectName string
+	ModulePath  string
+	Name        string // lowercase composite view name, e.g. "dashboard"
+	NameCamel   string
+	FromDomains []CompositeFromDomain
 }
 
 // HexModuleConfig carries per-module template data for the hexagonal
@@ -167,14 +206,18 @@ func showHelp() {
 	fmt.Println("  gen <domain>                Generate all layers for a domain module (full code gen)")
 	fmt.Println("  gen <layer> <domain>        Generate only a specific layer for a domain module")
 	fmt.Println("  gen handler <domain> <act>  Append an endpoint method and register its route")
+	fmt.Println("  gen view <domain>           Attach a server-rendered view onto an existing domain (Standard arch + UseWeb)")
+	fmt.Println("  gen view <name> --from=..   Compose a multi-domain server-rendered view page")
 	fmt.Println("  gen module <name>           Generate a bounded-context module (Hexagonal architecture only)")
 	fmt.Println("  extract <module>            Experimental: extract a module into a standalone microservice")
 	fmt.Println("  agents                      Generate AI agent/harness instructions (AGENTS.md, Claude Skill, Kiro steering)")
 	fmt.Println("\nSupported Layers:")
-	fmt.Println("  model, repository, usecase, handler, init, routes")
+	fmt.Println("  model, repository, usecase, handler, init, routes, view")
 	fmt.Println("\nHandler Append Options:")
 	fmt.Println("  --method=<METHOD>           HTTP Method (e.g. GET, POST, PUT, DELETE) [default: GET]")
 	fmt.Println("  --path=<PATH>               Route path [default: /<domain>/<action>]")
+	fmt.Println("\nView Options:")
+	fmt.Println("  --from=<domains>            Comma-separated source domains for a composite view (e.g. billing,shipping)")
 	fmt.Println("\nExtract Options:")
 	fmt.Println("  --out=<DIR>                 Target directory [default: ./<module>-service]")
 	fmt.Println("\nExamples:")
@@ -182,6 +225,8 @@ func showHelp() {
 	fmt.Println("  justgo gen billing")
 	fmt.Println("  justgo gen model billing")
 	fmt.Println("  justgo gen handler billing Create --method=POST --path=/api/v1/billing")
+	fmt.Println("  justgo gen view billing")
+	fmt.Println("  justgo gen view dashboard --from=billing,shipping")
 	fmt.Println("  justgo gen module billing")
 	fmt.Println("  justgo extract billing --out=./billing-service")
 	fmt.Println("  justgo agents")
@@ -193,7 +238,7 @@ func showHelp() {
 // based on the chosen router/DB/observability/messaging options — shared by
 // runNewProjectFlow and runExtractModuleFlow so a re-installed dependency
 // set never drifts between the two.
-func defaultDependencies(router string, useDB bool, dbEngine string, useObs bool, messageBroker, brokerBackend string) []string {
+func defaultDependencies(router string, useDB bool, dbEngine string, useObs bool, messageBroker, brokerBackend string, useWeb bool) []string {
 	var dependencies []string
 
 	dependencies = append(dependencies, "github.com/joho/godotenv")
@@ -205,6 +250,10 @@ func defaultDependencies(router string, useDB bool, dbEngine string, useObs bool
 
 	if useObs {
 		dependencies = append(dependencies, "github.com/goleggo/observer@v0.1.4")
+	}
+
+	if useWeb {
+		dependencies = append(dependencies, "github.com/a-h/templ")
 	}
 
 	if useDB {
@@ -399,6 +448,17 @@ func runNewProjectFlow() {
 		}
 	}
 
+	// 4.85 Prompt Server-Rendered UI (Standard Clean Architecture only)
+	var useWeb bool
+	if architecture == "standard" {
+		fmt.Print("Enable Server-Rendered UI (templ + htmx + Tailwind)? (y/N): ")
+		inputWeb, _ := reader.ReadString('\n')
+		webChoice := strings.ToLower(strings.TrimSpace(inputWeb))
+		if webChoice == "y" || webChoice == "yes" {
+			useWeb = true
+		}
+	}
+
 	// 5. Prompt Dependencies
 	fmt.Print("Enter Dependencies (space-separated, e.g. github.com/joho/godotenv): ")
 	inputDeps, _ := reader.ReadString('\n')
@@ -409,7 +469,7 @@ func runNewProjectFlow() {
 	}
 
 	// Add default packages automatically (router, observability, DB driver, messaging broker)
-	dependencies = append(dependencies, defaultDependencies(router, useDB, dbEngine, useObs, messageBroker, brokerBackend)...)
+	dependencies = append(dependencies, defaultDependencies(router, useDB, dbEngine, useObs, messageBroker, brokerBackend, useWeb)...)
 
 	// 6. Confirm Settings
 	fmt.Println("\nConfiguration Summary:")
@@ -441,6 +501,9 @@ func runNewProjectFlow() {
 			fmt.Println("  - Messaging    : Direct Synchronous Calls")
 		}
 	}
+	if useWeb {
+		fmt.Println("  - Server UI    : Enabled (templ + htmx + Tailwind)")
+	}
 	if len(dependencies) > 0 {
 		fmt.Printf("  - Dependencies : %s\n", strings.Join(dependencies, ", "))
 	} else {
@@ -457,7 +520,7 @@ func runNewProjectFlow() {
 
 	// 7. Generate Project
 	fmt.Printf("\nGenerating project '%s'...\n", projectName)
-	err := generateProject(projectName, goVersion, router, useDB, dbEngine, useObs, architecture, messageBroker, brokerBackend, dependencies)
+	err := generateProject(projectName, goVersion, router, useDB, dbEngine, useObs, architecture, messageBroker, brokerBackend, useWeb, dependencies)
 	if err != nil {
 		fmt.Printf("Error generating project: %v\n", err)
 		return
@@ -468,6 +531,10 @@ func runNewProjectFlow() {
 	fmt.Println(" Run the following commands to get started:")
 	fmt.Printf("   cd %s\n", projectName)
 	fmt.Println("   make run")
+	if useWeb {
+		fmt.Println("\n Server-Rendered UI is enabled. Before building Tailwind styles, run:")
+		fmt.Println("   make tailwindcss-install && make css")
+	}
 	fmt.Println("==================================================")
 }
 
@@ -1099,7 +1166,7 @@ func runExtractModuleFlow(args []string) {
 		return
 	}
 
-	deps := defaultDependencies(cfg.Router, cfg.UseDB, cfg.DBEngine, cfg.UseObs, cfg.MessageBroker, cfg.BrokerBackend)
+	deps := defaultDependencies(cfg.Router, cfg.UseDB, cfg.DBEngine, cfg.UseObs, cfg.MessageBroker, cfg.BrokerBackend, false)
 	if len(deps) > 0 {
 		fmt.Println("Installing dependencies...")
 		for _, dep := range deps {
@@ -1205,7 +1272,78 @@ func warnSiblingModuleImports(dir, newModuleName, extractedModule string) {
 	}
 }
 
-func generateProject(projectName, goVersion, router string, useDB bool, dbEngine string, useObs bool, architecture, messageBroker, brokerBackend string, dependencies []string) error {
+// scaffoldWebUI writes the internal/webassets/ embedded-assets package (CSS
+// input, a placeholder output.css so the go:embed build succeeds before
+// Tailwind has ever run, and a byte-for-byte vendored copy of htmx.min.js)
+// plus the shared internal/view/layout.templ HTML shell — the plumbing the
+// UseWeb toggle scaffolds once at `justgo new` time.
+func scaffoldWebUI(projectDir string, router string, projConfig ProjectConfig) error {
+	staticCSSDir := filepath.Join(projectDir, "internal", "webassets", "static", "css")
+	staticJSDir := filepath.Join(projectDir, "internal", "webassets", "static", "js")
+	if err := os.MkdirAll(staticCSSDir, 0755); err != nil {
+		return fmt.Errorf("failed to create webassets css dir: %w", err)
+	}
+	if err := os.MkdirAll(staticJSDir, 0755); err != nil {
+		return fmt.Errorf("failed to create webassets js dir: %w", err)
+	}
+
+	assetsTmpl, err := readTemplateContent(router, "web_assets")
+	if err != nil {
+		return err
+	}
+	if err := writeTemplate(filepath.Join(projectDir, "internal", "webassets", "assets.go"), assetsTmpl, projConfig); err != nil {
+		return err
+	}
+
+	inputCSSTmpl, err := readTemplateContent(router, "web_tailwind_input")
+	if err != nil {
+		return err
+	}
+	if err := writeTemplate(filepath.Join(staticCSSDir, "input.css"), inputCSSTmpl, projConfig); err != nil {
+		return err
+	}
+
+	// Placeholder so //go:embed static/* compiles before `make css` is ever run.
+	if err := os.WriteFile(filepath.Join(staticCSSDir, "output.css"), []byte("/* run `make tailwindcss-install && make css` to build this file */\n"), 0644); err != nil {
+		return fmt.Errorf("failed to write output.css placeholder: %w", err)
+	}
+
+	htmxBytes, err := readStaticAsset("web_htmx.min.js")
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(staticJSDir, "htmx.min.js"), htmxBytes, 0644); err != nil {
+		return fmt.Errorf("failed to write htmx.min.js: %w", err)
+	}
+
+	viewDir := filepath.Join(projectDir, "internal", "view")
+	if err := os.MkdirAll(viewDir, 0755); err != nil {
+		return fmt.Errorf("failed to create internal/view dir: %w", err)
+	}
+	layoutTmpl, err := readTemplateContent(router, "web_layout")
+	if err != nil {
+		return err
+	}
+	if err := writeTemplate(filepath.Join(viewDir, "layout.templ"), layoutTmpl, projConfig); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+// runTemplGenerate shells out to the templ codegen tool so freshly scaffolded
+// .templ files have a matching _templ.go immediately, mirroring the existing
+// `go mod tidy` exec.Command pattern used elsewhere in justgo.
+func runTemplGenerate(projectDir string) {
+	fmt.Println("Running templ generate...")
+	cmdTempl := exec.Command("go", "run", "github.com/a-h/templ/cmd/templ@latest", "generate")
+	cmdTempl.Dir = projectDir
+	if out, err := cmdTempl.CombinedOutput(); err != nil {
+		fmt.Printf("Warning: templ generate failed: %s\n", string(out))
+	}
+}
+
+func generateProject(projectName, goVersion, router string, useDB bool, dbEngine string, useObs bool, architecture, messageBroker, brokerBackend string, useWeb bool, dependencies []string) error {
 	projectDir := filepath.Join(".", projectName)
 	if err := os.MkdirAll(projectDir, 0755); err != nil {
 		return fmt.Errorf("failed to create root dir: %w", err)
@@ -1223,6 +1361,7 @@ func generateProject(projectName, goVersion, router string, useDB bool, dbEngine
 		Architecture:  architecture,
 		MessageBroker: messageBroker,
 		BrokerBackend: brokerBackend,
+		UseWeb:        useWeb,
 	}
 	cfgBytes, err := json.MarshalIndent(cfg, "", "  ")
 	if err == nil {
@@ -1239,6 +1378,7 @@ func generateProject(projectName, goVersion, router string, useDB bool, dbEngine
 		Architecture:  architecture,
 		MessageBroker: messageBroker,
 		BrokerBackend: brokerBackend,
+		UseWeb:        useWeb,
 	}
 
 	// Create internal/config/ config.go file and .env file
@@ -1368,6 +1508,14 @@ func generateProject(projectName, goVersion, router string, useDB bool, dbEngine
 		}
 	}
 
+	// Scaffold the Server-Rendered UI plumbing (Standard Clean Architecture
+	// only, enforced by the UseWeb prompt during runNewProjectFlow).
+	if useWeb {
+		if err := scaffoldWebUI(projectDir, router, projConfig); err != nil {
+			return err
+		}
+	}
+
 	structureText := defaultStructure
 	if isHexagonal {
 		structureText = defaultStructureHexagonal
@@ -1493,6 +1641,14 @@ func generateProject(projectName, goVersion, router string, useDB bool, dbEngine
 				fmt.Printf("Warning: failed to get %s: %s\n", dep, string(out))
 			}
 		}
+	}
+
+	if useWeb {
+		// templ generate must run before `go mod tidy` below: it produces
+		// the _templ.go files that actually import github.com/a-h/templ,
+		// otherwise tidy sees an unused require (nothing imports it yet)
+		// and strips it right back out.
+		runTemplGenerate(projectDir)
 	}
 
 	fmt.Println("Tidying up Go module...")
@@ -1807,6 +1963,11 @@ func runGranularGenFlow(layer string, domainName string, extraArgs []string) {
 		useDB = cfg.UseDB
 	}
 
+	if layer == "view" {
+		runGenViewFlow(root, modulePath, projectName, router, domainName, extraArgs)
+		return
+	}
+
 	domainCamel := toCamelCase(domainName)
 	domainLower := strings.ToLower(domainName)
 
@@ -2000,6 +2161,533 @@ func appendHandlerEndpoint(root, router, projectName, modulePath, domainLower, d
 		return
 	}
 	fmt.Printf("Registered route %s %s in: %s\n", method, path, routesFile)
+}
+
+// runGenViewFlow dispatches `justgo gen view <name> [--from=a,b,c]` to either
+// the single-domain attach flow (justgo gen view <domain>) or, when --from=
+// is present, the multi-domain composite flow.
+func runGenViewFlow(root, modulePath, projectName, router, name string, extraArgs []string) {
+	var fromDomains []string
+	for _, arg := range extraArgs {
+		if strings.HasPrefix(arg, "--from=") {
+			raw := strings.TrimPrefix(arg, "--from=")
+			for _, d := range strings.Split(raw, ",") {
+				d = strings.ToLower(strings.TrimSpace(d))
+				if d != "" {
+					fromDomains = append(fromDomains, d)
+				}
+			}
+		}
+	}
+
+	cfg, err := loadProjectConfig(root)
+	if err != nil {
+		fmt.Printf("Error: could not read .justgo.json: %v\n", err)
+		return
+	}
+	if cfg.Architecture == "hexagonal" {
+		fmt.Println("Error: 'gen view' is only supported for Standard Clean Architecture projects (v1).")
+		return
+	}
+
+	if len(fromDomains) > 0 {
+		runGenCompositeViewFlow(root, modulePath, projectName, router, name, fromDomains, cfg)
+		return
+	}
+
+	runGenSingleViewFlow(root, modulePath, projectName, router, name, cfg)
+}
+
+// ensureWebUIScaffolded lazily bootstraps internal/webassets/ and
+// internal/view/layout.templ and flips UseWeb=true in .justgo.json when a
+// project was created with UseWeb=false (or predates this feature) — so
+// `gen view` never requires re-running `justgo new`.
+func ensureWebUIScaffolded(root, router, projectName string, cfg *JustGoConfig) error {
+	layoutPath := filepath.Join(root, "internal", "view", "layout.templ")
+	if _, err := os.Stat(layoutPath); err == nil {
+		return nil
+	}
+
+	fmt.Println("Web UI plumbing not found. Bootstrapping internal/webassets and internal/view...")
+	projConfig := ProjectConfig{
+		ProjectName:   projectName,
+		ModulePath:    projectName,
+		Router:        cfg.Router,
+		UseDB:         cfg.UseDB,
+		DBEngine:      cfg.DBEngine,
+		UseObs:        cfg.UseObs,
+		Architecture:  cfg.Architecture,
+		MessageBroker: cfg.MessageBroker,
+		BrokerBackend: cfg.BrokerBackend,
+		UseWeb:        true,
+	}
+	if err := scaffoldWebUI(root, router, projConfig); err != nil {
+		return err
+	}
+
+	if !cfg.UseWeb {
+		cfg.UseWeb = true
+		if cfgBytes, err := json.MarshalIndent(cfg, "", "  "); err == nil {
+			_ = os.WriteFile(filepath.Join(root, ".justgo.json"), cfgBytes, 0644)
+		}
+
+		fmt.Println("Installing github.com/a-h/templ...")
+		cmdGet := exec.Command("go", "get", "github.com/a-h/templ")
+		cmdGet.Dir = root
+		if out, err := cmdGet.CombinedOutput(); err != nil {
+			fmt.Printf("Warning: failed to get github.com/a-h/templ: %s\n", string(out))
+		}
+	}
+
+	return nil
+}
+
+// injectGoImport splices importLine (a full quoted import path, e.g.
+// `"module/internal/billing/view"`) into an existing file's `import (`
+// block, right after the opening paren. No-ops if the import is already
+// present, so callers can safely re-run it.
+func injectGoImport(filePath, importLine string) error {
+	content, err := os.ReadFile(filePath)
+	if err != nil {
+		return err
+	}
+	str := string(content)
+	if strings.Contains(str, strings.TrimSpace(importLine)) {
+		return nil
+	}
+	idx := strings.Index(str, "import (")
+	if idx == -1 {
+		return fmt.Errorf("no import block found in %s", filePath)
+	}
+	insertAt := idx + len("import (")
+	updated := str[:insertAt] + "\n" + importLine + str[insertAt:]
+	return os.WriteFile(filePath, []byte(updated), 0644)
+}
+
+// appendViewHandlerMethod injects the domain's view package import (if not
+// already present) and appends a View<DomainCamel> method to an existing
+// generated handler file, rendering the domain's templ view instead of JSON.
+// Idempotent: does nothing if the method already exists.
+func appendViewHandlerMethod(handlerFile, router, modulePath, domainLower, domainCamel string) error {
+	content, err := os.ReadFile(handlerFile)
+	if err != nil {
+		return err
+	}
+	marker := fmt.Sprintf("View%s(", domainCamel)
+	if strings.Contains(string(content), marker) {
+		return nil
+	}
+
+	viewImport := fmt.Sprintf("\t\"%s/internal/%s/view\"", modulePath, domainLower)
+	if err := injectGoImport(handlerFile, viewImport); err != nil {
+		return err
+	}
+
+	// Re-read: injectGoImport may have just modified the file on disk.
+	content, err = os.ReadFile(handlerFile)
+	if err != nil {
+		return err
+	}
+
+	var methodBlock string
+	switch router {
+	case "gin":
+		methodBlock = fmt.Sprintf(`
+func (h *%sHandler) View%s(c *gin.Context) {
+	ctx := c.Request.Context()
+	id := c.Query("id")
+	if id == "" {
+		id = "default"
+	}
+	res, err := h.usecase.GetByID(ctx, id)
+	if err != nil {
+		c.String(http.StatusInternalServerError, err.Error())
+		return
+	}
+	c.Header("Content-Type", "text/html; charset=utf-8")
+	_ = view.%sView(res).Render(ctx, c.Writer)
+}
+`, domainCamel, domainCamel, domainCamel)
+	case "fiber":
+		methodBlock = fmt.Sprintf(`
+func (h *%sHandler) View%s(c fiber.Ctx) error {
+	ctx := c.Context()
+	id := c.Query("id")
+	if id == "" {
+		id = "default"
+	}
+	res, err := h.usecase.GetByID(ctx, id)
+	if err != nil {
+		return c.Status(http.StatusInternalServerError).SendString(err.Error())
+	}
+	c.Set("Content-Type", "text/html; charset=utf-8")
+	return view.%sView(res).Render(ctx, c.Response().BodyWriter())
+}
+`, domainCamel, domainCamel, domainCamel)
+	default: // std
+		methodBlock = fmt.Sprintf(`
+func (h *%sHandler) View%s(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	id := r.URL.Query().Get("id")
+	if id == "" {
+		id = "default"
+	}
+	res, err := h.usecase.GetByID(ctx, id)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_ = view.%sView(res).Render(ctx, w)
+}
+`, domainCamel, domainCamel, domainCamel)
+	}
+
+	return os.WriteFile(handlerFile, append(content, []byte(methodBlock)...), 0644)
+}
+
+// appendViewRoute registers "GET /<domain>/view" -> d.Handler.View<DomainCamel>
+// via the existing "// [justgo:routes]" marker, the same append mechanism
+// appendHandlerEndpoint uses for ad hoc actions. Idempotent.
+func appendViewRoute(routesFile, router, domainLower, domainCamel string) error {
+	content, err := os.ReadFile(routesFile)
+	if err != nil {
+		return err
+	}
+	str := string(content)
+
+	handlerCall := fmt.Sprintf("d.Handler.View%s", domainCamel)
+	if strings.Contains(str, handlerCall) {
+		return nil
+	}
+
+	path := "/" + domainLower + "/view"
+	var routeLine string
+	switch router {
+	case "gin":
+		routeLine = fmt.Sprintf("\tr.GET(\"%s\", %s)\n\t// [justgo:routes]", path, handlerCall)
+	case "fiber":
+		routeLine = fmt.Sprintf("\tapp.Get(\"%s\", %s)\n\t// [justgo:routes]", path, handlerCall)
+	default: // std
+		routeLine = fmt.Sprintf("\tmux.HandleFunc(\"GET %s\", %s)\n\t// [justgo:routes]", path, handlerCall)
+	}
+
+	if strings.Contains(str, "// [justgo:routes]") {
+		str = strings.Replace(str, "// [justgo:routes]", routeLine, 1)
+	} else {
+		lastBrace := strings.LastIndex(str, "}")
+		if lastBrace != -1 {
+			str = str[:lastBrace] + routeLine + "\n" + str[lastBrace:]
+		}
+	}
+
+	return os.WriteFile(routesFile, []byte(str), 0644)
+}
+
+// runGenSingleViewFlow implements `justgo gen view <domain>`: attaches a new
+// GET /<domain>/view HTML endpoint onto an already-generated domain, leaving
+// its existing JSON API untouched.
+func runGenSingleViewFlow(root, modulePath, projectName, router, domainName string, cfg *JustGoConfig) {
+	domainLower := strings.ToLower(strings.TrimSpace(domainName))
+	domainCamel := toCamelCase(domainLower)
+
+	handlerFile := filepath.Join(root, "internal", domainLower, "handler", domainLower+"_handler.go")
+	if _, err := os.Stat(handlerFile); os.IsNotExist(err) {
+		fmt.Printf("Error: domain '%s' has not been generated yet. Run 'justgo gen %s' first.\n", domainLower, domainLower)
+		return
+	}
+
+	if err := ensureWebUIScaffolded(root, router, projectName, cfg); err != nil {
+		fmt.Printf("Error bootstrapping web UI: %v\n", err)
+		return
+	}
+
+	dcfg := DomainConfig{
+		ProjectName: projectName,
+		ModulePath:  modulePath,
+		DomainName:  domainLower,
+		DomainCamel: domainCamel,
+		DomainLower: domainLower,
+		UseDB:       cfg.UseDB,
+		UseWeb:      true,
+	}
+
+	viewDir := filepath.Join(root, "internal", domainLower, "view")
+	if err := os.MkdirAll(viewDir, 0755); err != nil {
+		fmt.Printf("Error creating view dir: %v\n", err)
+		return
+	}
+	viewTmpl, err := readTemplateContent(router, "view")
+	if err != nil {
+		fmt.Printf("Error loading view template: %v\n", err)
+		return
+	}
+	viewFile := filepath.Join(viewDir, domainLower+"_view.templ")
+	if err := writeTemplate(viewFile, viewTmpl, dcfg); err != nil {
+		fmt.Printf("Error writing view file: %v\n", err)
+		return
+	}
+	fmt.Printf("Created: %s\n", filepath.Join("internal", domainLower, "view", domainLower+"_view.templ"))
+
+	if err := appendViewHandlerMethod(handlerFile, router, modulePath, domainLower, domainCamel); err != nil {
+		fmt.Printf("Error appending view handler method: %v\n", err)
+		return
+	}
+	fmt.Printf("Appended method View%s to: %s\n", domainCamel, handlerFile)
+
+	routesFile := filepath.Join(root, "internal", domainLower, "routes.go")
+	if err := appendViewRoute(routesFile, router, domainLower, domainCamel); err != nil {
+		fmt.Printf("Error registering view route: %v\n", err)
+		return
+	}
+	fmt.Printf("Registered route GET /%s/view in: %s\n", domainLower, routesFile)
+
+	runTemplGenerate(root)
+
+	fmt.Println("Done! View generated and wired up successfully.")
+}
+
+// rewireDomainToVariable rewrites an existing throwaway inline wiring line
+// in cmd/<project>/main.go (as generated by injectCodegenMarkers:
+// "<domain>.Init(<args>).RegisterRoutes(<routerVar>)") into a two-step form
+// that binds a "<domain>Domain" variable, so a composite view can later
+// reference that domain's already-wired Usecase. Idempotent: if the
+// two-step form is already present (e.g. a prior composite view already
+// rewired this domain), it does nothing and just returns the variable name.
+func rewireDomainToVariable(mainGoPath, domainLower string) (varName string, err error) {
+	varName = domainLower + "Domain"
+
+	content, err := os.ReadFile(mainGoPath)
+	if err != nil {
+		return "", err
+	}
+	str := string(content)
+
+	if strings.Contains(str, varName+" := "+domainLower+".Init(") {
+		return varName, nil
+	}
+
+	re := regexp.MustCompile(`(?m)^\t` + regexp.QuoteMeta(domainLower) + `\.Init\(([^)]*)\)\.RegisterRoutes\(([^)]*)\)$`)
+	loc := re.FindStringSubmatchIndex(str)
+	if loc == nil {
+		return "", fmt.Errorf("could not find inline wiring line for domain %q in %s (already customized by hand?)", domainLower, mainGoPath)
+	}
+
+	initArgs := str[loc[2]:loc[3]]
+	routerVar := str[loc[4]:loc[5]]
+	replacement := fmt.Sprintf("\t%s := %s.Init(%s)\n\t%s.RegisterRoutes(%s)", varName, domainLower, initArgs, varName, routerVar)
+
+	updated := str[:loc[0]] + replacement + str[loc[1]:]
+	if err := os.WriteFile(mainGoPath, []byte(updated), 0644); err != nil {
+		return "", err
+	}
+	return varName, nil
+}
+
+// injectCompositeViewMarkers wires a composite view's Init(...) call — which
+// takes each source domain's already-wired Usecase instead of a shared db
+// handle — into cmd/<project>/main.go's // [justgo:imports] / // [justgo:wire]
+// markers.
+func injectCompositeViewMarkers(root, modulePath, router, name string, domainVars []string) error {
+	var routerVar string
+	switch router {
+	case "gin":
+		routerVar = "r"
+	case "fiber":
+		routerVar = "app"
+	default:
+		routerVar = "mux"
+	}
+
+	importLines := []string{
+		fmt.Sprintf("\t%s \"%s/internal/%s\"", name, modulePath, name),
+	}
+
+	args := make([]string, len(domainVars))
+	for i, v := range domainVars {
+		args[i] = v + ".Usecase"
+	}
+
+	wireLines := []string{
+		fmt.Sprintf("\t// Wire up %s composite view", name),
+		fmt.Sprintf("\t%sDomain := %s.Init(%s)", name, name, strings.Join(args, ", ")),
+		fmt.Sprintf("\t%sDomain.RegisterRoutes(%s)", name, routerVar),
+	}
+
+	// Imports are order-independent, so the regular top-of-block
+	// injectMarkers is fine for those. The wire lines are not: this Init(...)
+	// call references domainVars bound by rewireDomainToVariable, so it must
+	// be textually ordered *after* those domains' own wiring lines — hence
+	// appendWireBlockEnd instead of injectMarkers for the wire half.
+	if err := injectMarkers(root, importLines, nil); err != nil {
+		return err
+	}
+	return appendWireBlockEnd(root, wireLines)
+}
+
+// appendWireBlockEnd splices wireLines at the END of the accumulated
+// "// [justgo:wire]" block — immediately before the first blank line that
+// follows the marker — instead of directly after the marker like
+// injectMarkers does. Composite views need this ordering: their Init(...)
+// call references other domains' already-bound variables, so it must appear
+// after those domains' own wiring lines, whatever position those happen to
+// be in.
+func appendWireBlockEnd(projectRoot string, wireLines []string) error {
+	return filepath.Walk(projectRoot, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		if info.IsDir() {
+			name := info.Name()
+			if name == ".git" || name == "vendor" || name == "node_modules" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if filepath.Ext(path) != ".go" {
+			return nil
+		}
+
+		content, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		lines := strings.Split(string(content), "\n")
+
+		markerIdx := -1
+		for i, line := range lines {
+			if strings.Contains(line, "// [justgo:wire]") {
+				markerIdx = i
+				break
+			}
+		}
+		if markerIdx == -1 {
+			return nil
+		}
+
+		insertAt := len(lines)
+		for i := markerIdx + 1; i < len(lines); i++ {
+			if strings.TrimSpace(lines[i]) == "" {
+				insertAt = i
+				break
+			}
+		}
+
+		newLines := make([]string, 0, len(lines)+len(wireLines))
+		newLines = append(newLines, lines[:insertAt]...)
+		newLines = append(newLines, wireLines...)
+		newLines = append(newLines, lines[insertAt:]...)
+
+		if err := os.WriteFile(path, []byte(strings.Join(newLines, "\n")), 0644); err != nil {
+			return fmt.Errorf("failed to write modified file %s: %w", path, err)
+		}
+		fmt.Printf("Injected wire-up code into %s\n", filepath.Base(path))
+		return nil
+	})
+}
+
+// runGenCompositeViewFlow implements `justgo gen view <name> --from=a,b,c`:
+// a lightweight package with no model/repository/usecase of its own that
+// composes several already-generated domains' data into a single page,
+// validating every --from domain exists before touching main.go.
+func runGenCompositeViewFlow(root, modulePath, projectName, router, name string, fromDomains []string, cfg *JustGoConfig) {
+	nameLower := strings.ToLower(strings.TrimSpace(name))
+	if nameLower == "" {
+		fmt.Println("Error: invalid view name")
+		return
+	}
+	nameCamel := toCamelCase(nameLower)
+
+	var fromCfg []CompositeFromDomain
+	for _, d := range fromDomains {
+		initFile := filepath.Join(root, "internal", d, "init.go")
+		if _, err := os.Stat(initFile); os.IsNotExist(err) {
+			fmt.Printf("Error: domain '%s' (from --from=) has not been generated yet. Run 'justgo gen %s' first.\n", d, d)
+			return
+		}
+		fromCfg = append(fromCfg, CompositeFromDomain{
+			Name:     d,
+			Camel:    toCamelCase(d),
+			ModelPkg: d + "Model",
+		})
+	}
+	if len(fromCfg) == 0 {
+		fmt.Println("Error: --from= requires at least one existing domain, e.g. --from=billing,shipping")
+		return
+	}
+
+	if err := ensureWebUIScaffolded(root, router, projectName, cfg); err != nil {
+		fmt.Printf("Error bootstrapping web UI: %v\n", err)
+		return
+	}
+
+	ccfg := CompositeViewConfig{
+		ProjectName: projectName,
+		ModulePath:  modulePath,
+		Name:        nameLower,
+		NameCamel:   nameCamel,
+		FromDomains: fromCfg,
+	}
+
+	compositeDir := filepath.Join(root, "internal", nameLower)
+	for _, sub := range []string{"handler", "view"} {
+		if err := os.MkdirAll(filepath.Join(compositeDir, sub), 0755); err != nil {
+			fmt.Printf("Error creating directory: %v\n", err)
+			return
+		}
+	}
+
+	type compositeFileSpec struct {
+		tmplName string
+		destRel  string
+	}
+	files := []compositeFileSpec{
+		{"composite_view", filepath.Join("view", nameLower+"_view.templ")},
+		{"composite_handler", filepath.Join("handler", nameLower+"_handler.go")},
+		{"composite_init", "init.go"},
+		{"composite_routes", "routes.go"},
+	}
+	for _, f := range files {
+		tmplContent, err := readTemplateContent(router, f.tmplName)
+		if err != nil {
+			fmt.Printf("Error loading %s template: %v\n", f.tmplName, err)
+			return
+		}
+		fullPath := filepath.Join(compositeDir, f.destRel)
+		if err := writeTemplate(fullPath, tmplContent, ccfg); err != nil {
+			fmt.Printf("Error writing file %s: %v\n", f.destRel, err)
+			return
+		}
+		fmt.Printf("Created: %s\n", filepath.Join("internal", nameLower, f.destRel))
+	}
+
+	// Rewrite each source domain's existing throwaway inline wiring into a
+	// two-step form so we can reference its already-wired Usecase.
+	mainGoPath := filepath.Join(root, "cmd", projectName, "main.go")
+	var domainVars []string
+	for _, d := range fromCfg {
+		varName, err := rewireDomainToVariable(mainGoPath, d.Name)
+		if err != nil {
+			fmt.Printf("Error rewiring domain '%s': %v\n", d.Name, err)
+			return
+		}
+		domainVars = append(domainVars, varName)
+	}
+
+	fmt.Println("Wiring up composite view routes and imports...")
+	if err := injectCompositeViewMarkers(root, modulePath, router, nameLower, domainVars); err != nil {
+		fmt.Printf("Error wiring up: %v\n", err)
+		return
+	}
+
+	runTemplGenerate(root)
+
+	fmt.Println("Running go mod tidy...")
+	cmdTidy := exec.Command("go", "mod", "tidy")
+	cmdTidy.Dir = root
+	_ = cmdTidy.Run()
+
+	fmt.Println("Done! Composite view generated and wired up successfully.")
 }
 
 func runMockgen(projectRoot, modulePath, domainLower, domainCamel string) {

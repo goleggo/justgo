@@ -1,0 +1,24 @@
+package view
+
+import (
+	layout "{{.ModulePath}}/internal/view"
+	"{{.ModulePath}}/internal/{{.DomainLower}}/model"
+)
+
+templ {{.DomainCamel}}View(item *model.{{.DomainCamel}}) {
+	@layout.Page("{{.DomainCamel}}") {
+		<div class="max-w-xl mx-auto mt-10 p-6 rounded-lg border border-gray-200 dark:border-gray-700">
+			<h1 class="text-2xl font-semibold mb-4">{{.DomainCamel}} Detail</h1>
+			<p class="text-sm text-gray-500 mb-2">ID</p>
+			<p class="mb-4">{ item.ID }</p>
+			<button
+				class="px-4 py-2 rounded bg-blue-600 text-white hover:bg-blue-700"
+				hx-get={ "/{{.DomainLower}}/view?id=" + item.ID }
+				hx-target="closest div"
+				hx-swap="outerHTML"
+			>
+				Refresh
+			</button>
+		</div>
+	}
+}

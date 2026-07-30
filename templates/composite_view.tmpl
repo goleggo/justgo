@@ -1,0 +1,23 @@
+package view
+
+import (
+	layout "{{.ModulePath}}/internal/view"
+	{{range .FromDomains}}
+	{{.ModelPkg}} "{{$.ModulePath}}/internal/{{.Name}}/model"
+	{{end}}
+)
+
+templ {{.NameCamel}}View({{range $i, $d := .FromDomains}}{{if $i}}, {{end}}{{$d.Name}} *{{$d.ModelPkg}}.{{$d.Camel}}{{end}}) {
+	@layout.Page("{{.NameCamel}}") {
+		<div class="max-w-2xl mx-auto mt-10 p-6 rounded-lg border border-gray-200 dark:border-gray-700 space-y-6">
+			<h1 class="text-2xl font-semibold mb-4">{{.NameCamel}}</h1>
+			{{range .FromDomains}}
+			<section>
+				<h2 class="text-lg font-medium">{{.Camel}}</h2>
+				<p class="text-sm text-gray-500">ID</p>
+				<p>{ {{.Name}}.ID }</p>
+			</section>
+			{{end}}
+		</div>
+	}
+}

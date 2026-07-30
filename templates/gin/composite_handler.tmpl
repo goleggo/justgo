@@ -1,0 +1,52 @@
+package handler
+
+import (
+	"context"
+	"net/http"
+
+	"github.com/gin-gonic/gin"
+	view "{{.ModulePath}}/internal/{{.Name}}/view"
+	{{range .FromDomains}}
+	{{.ModelPkg}} "{{$.ModulePath}}/internal/{{.Name}}/model"
+	{{end}}
+)
+
+{{range .FromDomains}}
+// {{.Camel}}Provider is a narrow local interface over {{.Name}}'s usecase,
+// mirroring the cross-module interface convention used by the hexagonal
+// factory/factory.go pattern.
+type {{.Camel}}Provider interface {
+	GetByID(ctx context.Context, id string) (*{{.ModelPkg}}.{{.Camel}}, error)
+}
+{{end}}
+
+type {{.NameCamel}}Handler struct {
+	{{range .FromDomains}}
+	{{.Camel}} {{.Camel}}Provider
+	{{end}}
+}
+
+func New{{.NameCamel}}Handler({{range $i, $d := .FromDomains}}{{if $i}}, {{end}}{{$d.Name}} {{$d.Camel}}Provider{{end}}) *{{.NameCamel}}Handler {
+	return &{{.NameCamel}}Handler{
+		{{range .FromDomains}}
+		{{.Camel}}: {{.Name}},
+		{{end}}
+	}
+}
+
+func (h *{{.NameCamel}}Handler) Get{{.NameCamel}}(c *gin.Context) {
+	ctx := c.Request.Context()
+	id := c.Query("id")
+	if id == "" {
+		id = "default"
+	}
+	{{range .FromDomains}}
+	{{.Name}}Res, {{.Name}}Err := h.{{.Camel}}.GetByID(ctx, id)
+	if {{.Name}}Err != nil {
+		c.String(http.StatusInternalServerError, {{.Name}}Err.Error())
+		return
+	}
+	{{end}}
+	c.Header("Content-Type", "text/html; charset=utf-8")
+	_ = view.{{.NameCamel}}View({{range $i, $d := .FromDomains}}{{if $i}}, {{end}}{{$d.Name}}Res{{end}}).Render(ctx, c.Writer)
+}

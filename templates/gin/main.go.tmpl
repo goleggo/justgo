@@ -21,6 +21,9 @@ import (
 	{{if .UseDB}}
 	"{{.ProjectName}}/pkg/database"
 	{{end}}
+	{{if .UseWeb}}
+	"{{.ProjectName}}/internal/webassets"
+	{{end}}
 	{{if .UseObs}}
 	"log/slog"
 	obsconfig "github.com/goleggo/observer/config"
@@ -65,7 +68,7 @@ func main() {
 	{{end}}
 
 	{{if .UseDB}}
-	db, err := database.Connect("{{if eq .DBEngine "postgres"}}pgx{{else}}{{.DBEngine}}{{end}}", cfg.DatabaseURL)
+	db, err := database.Connect("{{if eq .DBEngine "postgres"}}pgx{{else if eq .DBEngine "sqlite"}}sqlite3{{else}}{{.DBEngine}}{{end}}", cfg.DatabaseURL)
 	if err != nil {
 		{{if .UseObs}}
 		slog.Error("Failed to connect to database", "error", err)
@@ -79,6 +82,9 @@ func main() {
 	r := gin.Default()
 	{{if .UseObs}}
 	r.Use(obsgin.Logger())
+	{{end}}
+	{{if .UseWeb}}
+	r.StaticFS("/static", http.FS(webassets.StaticFS))
 	{{end}}
 
 	// [justgo:wire]

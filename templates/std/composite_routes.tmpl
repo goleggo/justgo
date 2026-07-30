@@ -1,0 +1,8 @@
+package {{.Name}}
+
+import "net/http"
+
+func (d *Domain) RegisterRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("/{{.Name}}", d.Handler.Get{{.NameCamel}})
+	// [justgo:routes]
+}

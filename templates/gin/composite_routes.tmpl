@@ -1,0 +1,8 @@
+package {{.Name}}
+
+import "github.com/gin-gonic/gin"
+
+func (d *Domain) RegisterRoutes(r *gin.Engine) {
+	r.GET("/{{.Name}}", d.Handler.Get{{.NameCamel}})
+	// [justgo:routes]
+}

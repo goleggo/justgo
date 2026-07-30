@@ -1,0 +1,16 @@
+package {{.Name}}
+
+import (
+	"{{.ModulePath}}/internal/{{.Name}}/handler"
+)
+
+type Domain struct {
+	Handler *handler.{{.NameCamel}}Handler
+}
+
+func Init({{range $i, $d := .FromDomains}}{{if $i}}, {{end}}{{$d.Name}} handler.{{$d.Camel}}Provider{{end}}) *Domain {
+	hndl := handler.New{{.NameCamel}}Handler({{range $i, $d := .FromDomains}}{{if $i}}, {{end}}{{$d.Name}}{{end}})
+	return &Domain{
+		Handler: hndl,
+	}
+}

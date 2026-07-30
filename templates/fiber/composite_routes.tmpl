@@ -1,0 +1,8 @@
+package {{.Name}}
+
+import "github.com/gofiber/fiber/v3"
+
+func (d *Domain) RegisterRoutes(app *fiber.App) {
+	app.Get("/{{.Name}}", d.Handler.Get{{.NameCamel}})
+	// [justgo:routes]
+}

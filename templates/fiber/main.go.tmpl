@@ -15,9 +15,15 @@ import (
 	"time"
 
 	"github.com/gofiber/fiber/v3"
+	{{if .UseWeb}}
+	"github.com/gofiber/fiber/v3/middleware/static"
+	{{end}}
 	"{{.ProjectName}}/internal/config"
 	{{if .UseDB}}
 	"{{.ProjectName}}/pkg/database"
+	{{end}}
+	{{if .UseWeb}}
+	"{{.ProjectName}}/internal/webassets"
 	{{end}}
 	{{if .UseObs}}
 	"log/slog"
@@ -62,7 +68,7 @@ func main() {
 	{{end}}
 
 	{{if .UseDB}}
-	db, err := database.Connect("{{if eq .DBEngine "postgres"}}pgx{{else}}{{.DBEngine}}{{end}}", cfg.DatabaseURL)
+	db, err := database.Connect("{{if eq .DBEngine "postgres"}}pgx{{else if eq .DBEngine "sqlite"}}sqlite3{{else}}{{.DBEngine}}{{end}}", cfg.DatabaseURL)
 	if err != nil {
 		{{if .UseObs}}
 		slog.Error("Failed to connect to database", "error", err)
@@ -74,6 +80,9 @@ func main() {
 	{{end}}
 
 	app := fiber.New()
+	{{if .UseWeb}}
+	app.Use("/static", static.New("", static.Config{FS: webassets.StaticFS}))
+	{{end}}
 
 	// [justgo:wire]
 

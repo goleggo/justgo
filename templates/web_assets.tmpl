@@ -1,0 +1,21 @@
+package webassets
+
+import (
+	"embed"
+	"io/fs"
+)
+
+//go:embed static/*
+var embeddedFS embed.FS
+
+// StaticFS is rooted at "static/" so callers resolve paths like
+// "css/output.css" directly, without the leading "static/" segment.
+var StaticFS fs.FS
+
+func init() {
+	sub, err := fs.Sub(embeddedFS, "static")
+	if err != nil {
+		panic(err)
+	}
+	StaticFS = sub
+}
