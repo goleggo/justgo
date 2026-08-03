@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"text/template"
 )
@@ -108,6 +109,7 @@ type ProjectConfig struct {
 	MessageBroker string
 	BrokerBackend string
 	UseWeb        bool
+	Domains       []string
 }
 
 type DomainConfig struct {
@@ -182,7 +184,7 @@ func main() {
 			runGranularGenFlow(os.Args[2], os.Args[3], os.Args[4:])
 		}
 	case "agents":
-		runAgentsFlow()
+		runAgentsFlow(os.Args[2:])
 	case "extract":
 		if len(os.Args) < 3 {
 			fmt.Println("Error: please specify a module name. Example:")
@@ -220,6 +222,9 @@ func showHelp() {
 	fmt.Println("  --from=<domains>            Comma-separated source domains for a composite view (e.g. billing,shipping)")
 	fmt.Println("\nExtract Options:")
 	fmt.Println("  --out=<DIR>                 Target directory [default: ./<module>-service]")
+	fmt.Println("\nAgents Options (skip the interactive prompt, e.g. for CI):")
+	fmt.Println("  --all                       Generate AGENTS.md, Claude Code Skill, and Kiro steering")
+	fmt.Println("  --target=<list>             Comma-separated subset of: agents, skill, kiro")
 	fmt.Println("\nExamples:")
 	fmt.Println("  justgo new")
 	fmt.Println("  justgo gen billing")
@@ -230,6 +235,8 @@ func showHelp() {
 	fmt.Println("  justgo gen module billing")
 	fmt.Println("  justgo extract billing --out=./billing-service")
 	fmt.Println("  justgo agents")
+	fmt.Println("  justgo agents --all")
+	fmt.Println("  justgo agents --target=agents,skill")
 	fmt.Println("\nNote: Mocks are automatically generated using mockgen (run 'make mock' to regenerate).")
 	fmt.Println("==========================================================")
 }
@@ -673,30 +680,86 @@ inclusion: always
 
 `
 
-func writeAgentsDoc(path, content string, config ProjectConfig) error {
+// detectExistingDomains scans a project for already-generated domains
+// (Standard architecture, `internal/<domain>/`) or bounded-context modules
+// (Hexagonal architecture, `modules/<name>/`) so `justgo agents` can list the
+// project's current state instead of only generic advice.
+func detectExistingDomains(root, architecture string) []string {
+	base := "internal"
+	if architecture == "hexagonal" {
+		base = "modules"
+	}
+
+	entries, err := os.ReadDir(filepath.Join(root, base))
+	if err != nil {
+		return nil
+	}
+
+	var names []string
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		if architecture == "hexagonal" {
+			names = append(names, e.Name())
+			continue
+		}
+		// Standard: only directories that look like a generated domain
+		// (have an init.go), excluding shared internal/ packages like
+		// config, webassets, view.
+		if _, statErr := os.Stat(filepath.Join(root, base, e.Name(), "init.go")); statErr == nil {
+			names = append(names, e.Name())
+		}
+	}
+	sort.Strings(names)
+	return names
+}
+
+const (
+	agentsGeneratedStart = "<!-- justgo:agents:generated:start -->"
+	agentsGeneratedEnd   = "<!-- justgo:agents:generated:end -->"
+)
+
+// writeAgentsDoc (re)writes an agent/harness doc (AGENTS.md, Claude Code
+// Skill, Kiro steering). The rendered body is wrapped in
+// agentsGeneratedStart/agentsGeneratedEnd markers. On a rerun, only the
+// content between those markers is replaced — frontmatter and any
+// user-added content before/after the markers is left untouched. If a file
+// already exists at path without the markers (hand-written, or predates
+// this marker scheme), writeAgentsDoc refuses to overwrite it.
+func writeAgentsDoc(path, frontmatter, body string, config ProjectConfig) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
 		return fmt.Errorf("failed to create directory for %s: %w", path, err)
 	}
 
-	t, err := template.New("agents").Parse(content)
+	t, err := template.New("agents").Parse(body)
 	if err != nil {
 		return fmt.Errorf("failed to parse template: %w", err)
 	}
 
-	f, err := os.Create(path)
-	if err != nil {
-		return fmt.Errorf("failed to create file %s: %w", path, err)
-	}
-	defer f.Close()
-
-	if err := t.Execute(f, config); err != nil {
+	var rendered strings.Builder
+	if err := t.Execute(&rendered, config); err != nil {
 		return fmt.Errorf("failed to execute template on %s: %w", path, err)
 	}
+	generatedBlock := agentsGeneratedStart + "\n" + rendered.String() + "\n" + agentsGeneratedEnd
 
-	return nil
+	existing, readErr := os.ReadFile(path)
+	if readErr == nil {
+		content := string(existing)
+		startIdx := strings.Index(content, agentsGeneratedStart)
+		endIdx := strings.Index(content, agentsGeneratedEnd)
+		if startIdx == -1 || endIdx == -1 || endIdx < startIdx {
+			return fmt.Errorf("%s already exists without justgo:agents generated markers — skipping to avoid overwriting hand-written content (delete the file to have justgo regenerate it fully)", path)
+		}
+		updated := content[:startIdx] + generatedBlock + content[endIdx+len(agentsGeneratedEnd):]
+		return os.WriteFile(path, []byte(updated), 0644)
+	}
+
+	full := frontmatter + generatedBlock + "\n"
+	return os.WriteFile(path, []byte(full), 0644)
 }
 
-func runAgentsFlow() {
+func runAgentsFlow(extraArgs []string) {
 	root, modulePath, projectName, err := detectProjectRoot()
 	if err != nil {
 		fmt.Printf("Error: %v\n", err)
@@ -707,43 +770,79 @@ func runAgentsFlow() {
 	useDB := false
 	dbEngine := ""
 	useObs := false
+	architecture := "standard"
+	messageBroker := ""
+	brokerBackend := ""
+	useWeb := false
 	if cfg, err := loadProjectConfig(root); err == nil {
 		router = cfg.Router
 		useDB = cfg.UseDB
 		dbEngine = cfg.DBEngine
 		useObs = cfg.UseObs
+		if cfg.Architecture != "" {
+			architecture = cfg.Architecture
+		}
+		messageBroker = cfg.MessageBroker
+		brokerBackend = cfg.BrokerBackend
+		useWeb = cfg.UseWeb
 	}
 
 	fmt.Printf("Detected project '%s' (module: '%s', router: '%s') at: %s\n", projectName, modulePath, router, root)
 
-	reader := bufio.NewReader(os.Stdin)
-	fmt.Println("\nWhich AI agent/harness docs do you want to generate?")
-	fmt.Println("  1. AGENTS.md (universal: Claude Code, Codex, Cursor, VS Code, ...)")
-	fmt.Println("  2. Claude Code Skill (.claude/skills/justgo-workflow/SKILL.md)")
-	fmt.Println("  3. Kiro steering (.kiro/steering/justgo-workflow.md)")
-	fmt.Println("  4. All of the above")
-	fmt.Print("Enter choice(s), comma-separated [default: 1]: ")
-	input, _ := reader.ReadString('\n')
-	choice := strings.TrimSpace(input)
-	if choice == "" {
-		choice = "1"
-	}
-
 	selected := map[string]bool{}
-	for _, part := range strings.Split(choice, ",") {
-		switch strings.TrimSpace(part) {
-		case "1":
-			selected["agents"] = true
-		case "2":
-			selected["skill"] = true
-		case "3":
-			selected["kiro"] = true
-		case "4":
+	nonInteractive := false
+	for _, arg := range extraArgs {
+		switch {
+		case arg == "--all":
+			nonInteractive = true
 			selected["agents"] = true
 			selected["skill"] = true
 			selected["kiro"] = true
+		case strings.HasPrefix(arg, "--target="):
+			nonInteractive = true
+			for _, part := range strings.Split(strings.TrimPrefix(arg, "--target="), ",") {
+				switch strings.TrimSpace(part) {
+				case "agents":
+					selected["agents"] = true
+				case "skill":
+					selected["skill"] = true
+				case "kiro":
+					selected["kiro"] = true
+				}
+			}
 		}
 	}
+
+	if !nonInteractive {
+		reader := bufio.NewReader(os.Stdin)
+		fmt.Println("\nWhich AI agent/harness docs do you want to generate?")
+		fmt.Println("  1. AGENTS.md (universal: Claude Code, Codex, Cursor, VS Code, ...)")
+		fmt.Println("  2. Claude Code Skill (.claude/skills/justgo-workflow/SKILL.md)")
+		fmt.Println("  3. Kiro steering (.kiro/steering/justgo-workflow.md)")
+		fmt.Println("  4. All of the above")
+		fmt.Print("Enter choice(s), comma-separated [default: 1]: ")
+		input, _ := reader.ReadString('\n')
+		choice := strings.TrimSpace(input)
+		if choice == "" {
+			choice = "1"
+		}
+
+		for _, part := range strings.Split(choice, ",") {
+			switch strings.TrimSpace(part) {
+			case "1":
+				selected["agents"] = true
+			case "2":
+				selected["skill"] = true
+			case "3":
+				selected["kiro"] = true
+			case "4":
+				selected["agents"] = true
+				selected["skill"] = true
+				selected["kiro"] = true
+			}
+		}
+	}
+
 	if len(selected) == 0 {
 		fmt.Println("No valid choice selected. Nothing generated.")
 		return
@@ -756,36 +855,41 @@ func runAgentsFlow() {
 	}
 
 	config := ProjectConfig{
-		ProjectName: projectName,
-		ModulePath:  modulePath,
-		Router:      router,
-		UseDB:       useDB,
-		DBEngine:    dbEngine,
-		UseObs:      useObs,
+		ProjectName:   projectName,
+		ModulePath:    modulePath,
+		Router:        router,
+		UseDB:         useDB,
+		DBEngine:      dbEngine,
+		UseObs:        useObs,
+		Architecture:  architecture,
+		MessageBroker: messageBroker,
+		BrokerBackend: brokerBackend,
+		Domains:       detectExistingDomains(root, architecture),
+		UseWeb:        useWeb,
 	}
 
 	if selected["agents"] {
 		path := filepath.Join(root, "AGENTS.md")
-		if err := writeAgentsDoc(path, body, config); err != nil {
-			fmt.Printf("Error writing AGENTS.md: %v\n", err)
+		if err := writeAgentsDoc(path, "", body, config); err != nil {
+			fmt.Printf("Skipped AGENTS.md: %v\n", err)
 		} else {
-			fmt.Printf("Created: %s\n", path)
+			fmt.Printf("Wrote: %s\n", path)
 		}
 	}
 	if selected["skill"] {
 		path := filepath.Join(root, ".claude", "skills", "justgo-workflow", "SKILL.md")
-		if err := writeAgentsDoc(path, claudeSkillFrontmatter+body, config); err != nil {
-			fmt.Printf("Error writing Claude Code Skill: %v\n", err)
+		if err := writeAgentsDoc(path, claudeSkillFrontmatter, body, config); err != nil {
+			fmt.Printf("Skipped Claude Code Skill: %v\n", err)
 		} else {
-			fmt.Printf("Created: %s\n", path)
+			fmt.Printf("Wrote: %s\n", path)
 		}
 	}
 	if selected["kiro"] {
 		path := filepath.Join(root, ".kiro", "steering", "justgo-workflow.md")
-		if err := writeAgentsDoc(path, kiroSteeringFrontmatter+body, config); err != nil {
-			fmt.Printf("Error writing Kiro steering doc: %v\n", err)
+		if err := writeAgentsDoc(path, kiroSteeringFrontmatter, body, config); err != nil {
+			fmt.Printf("Skipped Kiro steering doc: %v\n", err)
 		} else {
-			fmt.Printf("Created: %s\n", path)
+			fmt.Printf("Wrote: %s\n", path)
 		}
 	}
 

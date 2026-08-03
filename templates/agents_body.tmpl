@@ -5,31 +5,76 @@ go through it rather than hand-written boilerplate.
 
 ## Stack
 - HTTP router: {{.Router}}
+- Architecture: {{if eq .Architecture "hexagonal"}}Modular Monolith (Hexagonal ports/adapters, one bounded-context module per feature){{else}}Standard Clean Architecture{{end}}
 {{if .UseDB}}- Database: {{.DBEngine}} via sqlc{{end}}
 {{if .UseObs}}- Observability: github.com/goleggo/observer (slog + OpenTelemetry){{end}}
+{{if .UseWeb}}- Server-rendered UI: templ + htmx + Tailwind CSS (internal/webassets, internal/view){{end}}
+{{if and .MessageBroker (ne .MessageBroker "direct")}}- Messaging: {{.MessageBroker}} ({{.BrokerBackend}}){{end}}
+{{if .Domains}}
+## Current {{if eq .Architecture "hexagonal"}}modules{{else}}domains{{end}}
 
+This project already has the following {{if eq .Architecture "hexagonal"}}modules (under `modules/`){{else}}domains (under `internal/`){{end}} generated — prefer extending these over creating near-duplicates:
+{{range .Domains}}
+- {{.}}
+{{- end}}
+{{end}}
 ## Adding functionality
+{{if eq .Architecture "hexagonal"}}
+Add a new bounded-context module (public API + ports/service/adapter + factory wiring):
 
+    justgo gen module <name>
+
+Extract an existing module into a standalone microservice (experimental):
+
+    justgo extract <module> --out=./<module>-service
+{{else}}
 Add a new domain (model + repository + usecase + handler + wiring):
 
     justgo gen <domain>
 
-Add a single layer only (model, repository, usecase, handler, init, routes):
+Add a single layer only (model, repository, usecase, handler, init, routes{{if .UseWeb}}, view{{end}}):
 
     justgo gen <layer> <domain>
 
 Append an endpoint action to an existing handler + route:
 
     justgo gen handler <domain> <action> [--method=GET|POST|PUT|DELETE] [--path=/custom/path]
+{{if .UseWeb}}
+Attach a server-rendered view to an existing domain — adds a new `GET /<domain>/view`
+HTML endpoint alongside (not replacing) its existing JSON API:
 
+    justgo gen view <domain>
+
+Compose a server-rendered page from multiple domains' data:
+
+    justgo gen view <name> --from=<domain1>,<domain2>,...
+{{end}}
+{{end}}
 ## Rules for editing generated code
-
+{{if eq .Architecture "hexagonal"}}
+- Never hand-edit between the `// [justgo:imports]` / `// [justgo:wire]` markers
+  in cmd/{{.ProjectName}}/main.go — `justgo gen module <name>` rewrites these blocks.
+- Never hand-edit a module's `factory/factory.go` wiring — regenerate via `justgo gen module`.
+{{else}}
 - Never hand-edit between the `// [justgo:imports]` / `// [justgo:wire]` markers
   in cmd/{{.ProjectName}}/main.go — `justgo gen <domain>` rewrites these blocks.
 - Never hand-edit around the `// [justgo:routes]` marker in
-  internal/<domain>/routes.go — use `justgo gen handler` to add routes instead.
+  internal/<domain>/routes.go — use `justgo gen handler`{{if .UseWeb}} or `justgo gen view`{{end}} to add routes instead.
+{{end}}
 - After changing a repository or usecase interface, run `make mock` to
   regenerate mocks rather than hand-editing internal/<domain>/mocks/.
+{{if .UseWeb}}
+- After editing a `.templ` file, run `make templ` (or
+  `go run github.com/a-h/templ/cmd/templ@latest generate`) to regenerate its
+  `_templ.go` companion — never hand-edit `_templ.go` files directly.
+- After editing `internal/webassets/static/css/input.css`, run `make css` to
+  rebuild `output.css` (requires the standalone Tailwind CLI — run
+  `make tailwindcss-install` once if it isn't present yet).
+{{end}}
+{{if and .MessageBroker (ne .MessageBroker "direct")}}
+- Messaging uses {{.MessageBroker}} ({{.BrokerBackend}}) — regenerate publish/subscribe
+  wiring through the standard `gen` flow rather than hand-wiring new topics/handlers.
+{{end}}
 - To change generated boilerplate project-wide, add overrides under
   templates/<router>/<name>.tmpl or templates/<name>.tmpl instead of editing
   already-generated files.
