@@ -48,4 +48,5 @@ func New(
 
 func (m *Module) RegisterRoutes(app *fiber.App) {
 	app.Get("/{{.ModuleName}}", m.components.Handler.Get{{.ModuleCamel}})
+	// [justgo:hexroutes]
 }

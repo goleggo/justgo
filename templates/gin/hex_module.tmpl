@@ -48,4 +48,5 @@ func New(
 
 func (m *Module) RegisterRoutes(r *gin.Engine) {
 	r.GET("/{{.ModuleName}}", m.components.Handler.Get{{.ModuleCamel}})
+	// [justgo:hexroutes]
 }

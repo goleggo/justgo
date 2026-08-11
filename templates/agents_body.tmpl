@@ -24,6 +24,14 @@ Add a new bounded-context module (public API + ports/service/adapter + factory w
 
     justgo gen module <name>
 
+Regenerate a single layer of an existing module (public, ports, service, repository, handler, factory, wiring):
+
+    justgo gen module <name> <layer>
+
+Append an endpoint action to an existing module's handler + wire its route:
+
+    justgo gen module <name> handler <action> [--method=GET|POST|PUT|DELETE] [--path=/custom/path]
+
 Extract an existing module into a standalone microservice (experimental):
 
     justgo extract <module> --out=./<module>-service
@@ -54,7 +62,12 @@ Compose a server-rendered page from multiple domains' data:
 {{if eq .Architecture "hexagonal"}}
 - Never hand-edit between the `// [justgo:imports]` / `// [justgo:wire]` markers
   in cmd/{{.ProjectName}}/main.go — `justgo gen module <name>` rewrites these blocks.
-- Never hand-edit a module's `factory/factory.go` wiring — regenerate via `justgo gen module`.
+- Never hand-edit a module's `factory/factory.go` wiring — regenerate via `justgo gen module <name> factory`.
+- Never hand-edit around the `// [justgo:hexroutes]` marker in a module's
+  `module/module.go` — use `justgo gen module <name> handler <action>` to add routes instead.
+- To regenerate a single file of an existing module (e.g. after a template
+  override), use `justgo gen module <name> <layer>` instead of hand-editing
+  it directly.
 {{else}}
 - Never hand-edit between the `// [justgo:imports]` / `// [justgo:wire]` markers
   in cmd/{{.ProjectName}}/main.go — `justgo gen <domain>` rewrites these blocks.

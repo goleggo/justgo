@@ -47,4 +47,5 @@ func New(
 
 func (m *Module) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/{{.ModuleName}}", m.components.Handler.Get{{.ModuleCamel}})
+	// [justgo:hexroutes]
 }

@@ -177,7 +177,11 @@ func main() {
 				fmt.Println("  justgo gen module billing")
 				return
 			}
-			runGenHexModuleFlow(os.Args[3])
+			if len(os.Args) == 4 {
+				runGenHexModuleFlow(os.Args[3])
+			} else {
+				runGranularHexGenFlow(os.Args[3], os.Args[4], os.Args[5:])
+			}
 		} else if len(os.Args) == 3 {
 			runGenModuleFlow(os.Args[2])
 		} else {
@@ -211,10 +215,14 @@ func showHelp() {
 	fmt.Println("  gen view <domain>           Attach a server-rendered view onto an existing domain (Standard arch + UseWeb)")
 	fmt.Println("  gen view <name> --from=..   Compose a multi-domain server-rendered view page")
 	fmt.Println("  gen module <name>           Generate a bounded-context module (Hexagonal architecture only)")
+	fmt.Println("  gen module <name> <layer>   Generate only a specific layer of an existing module (Hexagonal only)")
+	fmt.Println("  gen module <name> handler <act>  Append an endpoint method and register its route (Hexagonal only)")
 	fmt.Println("  extract <module>            Experimental: extract a module into a standalone microservice")
 	fmt.Println("  agents                      Generate AI agent/harness instructions (AGENTS.md, Claude Skill, Kiro steering)")
-	fmt.Println("\nSupported Layers:")
+	fmt.Println("\nSupported Layers (Standard architecture):")
 	fmt.Println("  model, repository, usecase, handler, init, routes, view")
+	fmt.Println("\nSupported Layers (Hexagonal architecture, via 'gen module <name> <layer>'):")
+	fmt.Println("  public, ports, service, repository, handler, factory, wiring")
 	fmt.Println("\nHandler Append Options:")
 	fmt.Println("  --method=<METHOD>           HTTP Method (e.g. GET, POST, PUT, DELETE) [default: GET]")
 	fmt.Println("  --path=<PATH>               Route path [default: /<domain>/<action>]")
@@ -233,6 +241,8 @@ func showHelp() {
 	fmt.Println("  justgo gen view billing")
 	fmt.Println("  justgo gen view dashboard --from=billing,shipping")
 	fmt.Println("  justgo gen module billing")
+	fmt.Println("  justgo gen module billing service")
+	fmt.Println("  justgo gen module billing handler Create --method=POST --path=/api/v1/billing")
 	fmt.Println("  justgo extract billing --out=./billing-service")
 	fmt.Println("  justgo agents")
 	fmt.Println("  justgo agents --all")
@@ -560,9 +570,18 @@ func runGenModuleFlow(domainName string) {
 
 	router := "gin" // fallback default
 	useDB := false
+	architecture := "standard"
 	if cfg, err := loadProjectConfig(root); err == nil {
 		router = cfg.Router
 		useDB = cfg.UseDB
+		if cfg.Architecture != "" {
+			architecture = cfg.Architecture
+		}
+	}
+	if architecture == "hexagonal" {
+		fmt.Println("Error: this project uses Modular Monolith (Hexagonal) architecture, not Standard Clean Architecture.")
+		fmt.Printf("Use 'justgo gen module %s' instead.\n", domainName)
+		return
 	}
 
 	fmt.Printf("Detected project '%s' (module: '%s', router: '%s') at: %s\n", projectName, modulePath, router, root)
@@ -896,6 +915,209 @@ func runAgentsFlow(extraArgs []string) {
 	fmt.Println("Done!")
 }
 
+// hexFileSpec maps a hexagonal module's granular layer name to the template
+// that renders it and its destination path relative to modules/<name>/.
+type hexFileSpec struct {
+	layer    string
+	tmplName string
+	destRel  string
+}
+
+// hexModuleFileSpecs is the single source of truth for which files make up a
+// hexagonal module — shared by runGenHexModuleFlow (writes all of them) and
+// runGranularHexGenFlow (writes just one).
+func hexModuleFileSpecs(moduleName string) []hexFileSpec {
+	return []hexFileSpec{
+		{"public", "hex_public", moduleName + ".go"},
+		{"ports", "hex_ports", filepath.Join("internal", "ports", "repository.go")},
+		{"service", "hex_service", filepath.Join("internal", "service", moduleName+"_service.go")},
+		{"repository", "hex_repository", filepath.Join("internal", "adapter", "repository", moduleName+"_repository.go")},
+		{"handler", "hex_handler", filepath.Join("internal", "adapter", "http", moduleName+"_handler.go")},
+		{"factory", "hex_factory", filepath.Join("factory", "factory.go")},
+		{"wiring", "hex_module", filepath.Join("module", "module.go")},
+	}
+}
+
+// runGranularHexGenFlow is the Hexagonal-architecture analog of
+// runGranularGenFlow: regenerate a single layer file of an already-generated
+// module, or (layer == "handler" with an action argument) append a new stub
+// endpoint to it, mirroring appendHandlerEndpoint's convention.
+func runGranularHexGenFlow(moduleName, layer string, extraArgs []string) {
+	moduleName = strings.ToLower(strings.TrimSpace(moduleName))
+	layer = strings.ToLower(strings.TrimSpace(layer))
+	if moduleName == "" {
+		fmt.Println("Error: invalid module name")
+		return
+	}
+
+	root, modulePath, projectName, err := detectProjectRoot()
+	if err != nil {
+		fmt.Printf("Error: %v\n", err)
+		return
+	}
+
+	cfg, err := loadProjectConfig(root)
+	if err != nil {
+		fmt.Printf("Error: could not read .justgo.json: %v\n", err)
+		return
+	}
+	if cfg.Architecture != "hexagonal" {
+		fmt.Println("Error: this project uses Standard Clean Architecture, not Modular Monolith (Hexagonal).")
+		fmt.Printf("Use 'justgo gen %s %s' instead.\n", layer, moduleName)
+		return
+	}
+
+	moduleDir := filepath.Join(root, "modules", moduleName)
+	if _, err := os.Stat(moduleDir); err != nil {
+		fmt.Printf("Error: module '%s' not found at %s — run 'justgo gen module %s' first.\n", moduleName, moduleDir, moduleName)
+		return
+	}
+
+	moduleCamel := toCamelCase(moduleName)
+
+	if layer == "handler" && len(extraArgs) > 0 {
+		actionName := extraArgs[0]
+		if strings.HasPrefix(actionName, "-") {
+			fmt.Println("Error: please specify an endpoint action name. Example: justgo gen module billing handler Create")
+			return
+		}
+		appendHexHandlerEndpoint(root, cfg.Router, moduleName, moduleCamel, actionName, extraArgs[1:])
+		return
+	}
+
+	var spec *hexFileSpec
+	for _, f := range hexModuleFileSpecs(moduleName) {
+		if f.layer == layer {
+			spec = &f
+			break
+		}
+	}
+	if spec == nil {
+		fmt.Printf("Error: unknown layer '%s'. Supported layers: public, ports, service, repository, handler, factory, wiring\n", layer)
+		return
+	}
+
+	config := HexModuleConfig{
+		ProjectName:   projectName,
+		ModulePath:    modulePath,
+		ModuleName:    moduleName,
+		ModuleCamel:   moduleCamel,
+		UseDB:         cfg.UseDB,
+		DBEngine:      cfg.DBEngine,
+		MessageBroker: cfg.MessageBroker,
+		BrokerBackend: cfg.BrokerBackend,
+	}
+
+	tmplContent, err := readTemplateContent(cfg.Router, spec.tmplName)
+	if err != nil {
+		fmt.Printf("Error loading %s template: %v\n", spec.tmplName, err)
+		return
+	}
+	fullPath := filepath.Join(moduleDir, spec.destRel)
+	if err := os.MkdirAll(filepath.Dir(fullPath), 0755); err != nil {
+		fmt.Printf("Error creating dir for %s: %v\n", spec.destRel, err)
+		return
+	}
+	if err := writeTemplate(fullPath, tmplContent, config); err != nil {
+		fmt.Printf("Error writing file %s: %v\n", spec.destRel, err)
+		return
+	}
+	fmt.Printf("Generated specific layer '%s' at: %s\n", layer, filepath.Join("modules", moduleName, spec.destRel))
+
+	if layer == "repository" {
+		runHexMockgen(root, moduleName)
+	}
+}
+
+// appendHexHandlerEndpoint appends a new stub HTTP endpoint method to an
+// existing hexagonal module's adapter/http handler and wires it into
+// module.go's RegisterRoutes, mirroring appendHandlerEndpoint's stub-method
+// convention for the Standard architecture (canned response, no invented
+// service/port methods — wiring real business logic stays a manual step).
+func appendHexHandlerEndpoint(root, router, moduleName, moduleCamel, actionName string, args []string) {
+	method := "GET"
+	actionLower := strings.ToLower(actionName)
+	actionCamel := toCamelCase(actionName)
+	path := "/" + moduleName + "/" + actionLower
+
+	for _, arg := range args {
+		if strings.HasPrefix(arg, "--method=") {
+			method = strings.ToUpper(strings.TrimPrefix(arg, "--method="))
+		} else if strings.HasPrefix(arg, "--path=") {
+			path = strings.TrimPrefix(arg, "--path=")
+		}
+	}
+
+	handlerFile := filepath.Join(root, "modules", moduleName, "internal", "adapter", "http", moduleName+"_handler.go")
+	moduleFile := filepath.Join(root, "modules", moduleName, "module", "module.go")
+
+	handlerContent, err := os.ReadFile(handlerFile)
+	if err != nil {
+		fmt.Printf("Error reading handler file (has 'justgo gen module %s' been run?): %v\n", moduleName, err)
+		return
+	}
+
+	var methodBlock string
+	switch router {
+	case "gin":
+		methodBlock = fmt.Sprintf("\nfunc (h *%sHandler) %s(c *gin.Context) {\n\t// TODO: implement endpoint business logic\n\tc.JSON(stdhttp.StatusOK, gin.H{\"message\": \"implemented %s\"})\n}\n", moduleCamel, actionCamel, actionCamel)
+	case "fiber":
+		methodBlock = fmt.Sprintf("\nfunc (h *%sHandler) %s(c fiber.Ctx) error {\n\t// TODO: implement endpoint business logic\n\treturn c.JSON(fiber.Map{\"message\": \"implemented %s\"})\n}\n", moduleCamel, actionCamel, actionCamel)
+	default: // std
+		methodBlock = fmt.Sprintf("\nfunc (h *%sHandler) %s(w stdhttp.ResponseWriter, r *stdhttp.Request) {\n\t// TODO: implement endpoint business logic\n\tw.Header().Set(\"Content-Type\", \"application/json\")\n\tw.Write([]byte(`{\"message\": \"implemented %s\"}`))\n}\n", moduleCamel, actionCamel, actionCamel)
+	}
+
+	newHandlerContent := string(handlerContent) + methodBlock
+	if err := os.WriteFile(handlerFile, []byte(newHandlerContent), 0644); err != nil {
+		fmt.Printf("Error writing handler endpoint method: %v\n", err)
+		return
+	}
+	fmt.Printf("Appended method %s to: %s\n", actionCamel, handlerFile)
+
+	moduleContent, err := os.ReadFile(moduleFile)
+	if err != nil {
+		fmt.Printf("Error reading module.go: %v\n", err)
+		return
+	}
+
+	var routeLine string
+	switch router {
+	case "gin":
+		routeLine = fmt.Sprintf("\tr.%s(\"%s\", m.components.Handler.%s)\n\t// [justgo:hexroutes]", strings.ToUpper(method), path, actionCamel)
+	case "fiber":
+		var methodCall string
+		switch strings.ToUpper(method) {
+		case "POST":
+			methodCall = "Post"
+		case "PUT":
+			methodCall = "Put"
+		case "DELETE":
+			methodCall = "Delete"
+		default:
+			methodCall = "Get"
+		}
+		routeLine = fmt.Sprintf("\tapp.%s(\"%s\", m.components.Handler.%s)\n\t// [justgo:hexroutes]", methodCall, path, actionCamel)
+	default: // std
+		routeLine = fmt.Sprintf("\tmux.HandleFunc(\"%s %s\", m.components.Handler.%s)\n\t// [justgo:hexroutes]", strings.ToUpper(method), path, actionCamel)
+	}
+
+	moduleStr := string(moduleContent)
+	if strings.Contains(moduleStr, "// [justgo:hexroutes]") {
+		moduleStr = strings.Replace(moduleStr, "// [justgo:hexroutes]", routeLine, 1)
+	} else {
+		lastBrace := strings.LastIndex(moduleStr, "}")
+		if lastBrace != -1 {
+			moduleStr = moduleStr[:lastBrace] + routeLine + "\n" + moduleStr[lastBrace:]
+		}
+	}
+
+	if err := os.WriteFile(moduleFile, []byte(moduleStr), 0644); err != nil {
+		fmt.Printf("Error writing route registration: %v\n", err)
+		return
+	}
+	fmt.Printf("Registered route %s %s in: %s\n", method, path, moduleFile)
+}
+
 // runGenHexModuleFlow scaffolds a bounded-context module for the Modular
 // Monolith (Hexagonal) architecture: a public API file, a private
 // internal/{ports,service,adapter} tree, a factory/ DI wiring package, and a
@@ -961,21 +1183,7 @@ func runGenHexModuleFlow(moduleName string) {
 		}
 	}
 
-	type hexFileSpec struct {
-		tmplName string
-		destRel  string
-	}
-	files := []hexFileSpec{
-		{"hex_public", moduleName + ".go"},
-		{"hex_ports", filepath.Join("internal", "ports", "repository.go")},
-		{"hex_service", filepath.Join("internal", "service", moduleName+"_service.go")},
-		{"hex_repository", filepath.Join("internal", "adapter", "repository", moduleName+"_repository.go")},
-		{"hex_handler", filepath.Join("internal", "adapter", "http", moduleName+"_handler.go")},
-		{"hex_factory", filepath.Join("factory", "factory.go")},
-		{"hex_module", filepath.Join("module", "module.go")},
-	}
-
-	for _, f := range files {
+	for _, f := range hexModuleFileSpecs(moduleName) {
 		tmplContent, err := readTemplateContent(router, f.tmplName)
 		if err != nil {
 			fmt.Printf("Error loading %s template: %v\n", f.tmplName, err)
@@ -2062,13 +2270,23 @@ func runGranularGenFlow(layer string, domainName string, extraArgs []string) {
 
 	router := "gin"
 	useDB := false
+	architecture := "standard"
 	if cfg, err := loadProjectConfig(root); err == nil {
 		router = cfg.Router
 		useDB = cfg.UseDB
+		if cfg.Architecture != "" {
+			architecture = cfg.Architecture
+		}
 	}
 
 	if layer == "view" {
 		runGenViewFlow(root, modulePath, projectName, router, domainName, extraArgs)
+		return
+	}
+
+	if architecture == "hexagonal" {
+		fmt.Println("Error: this project uses Modular Monolith (Hexagonal) architecture, not Standard Clean Architecture.")
+		fmt.Printf("Use 'justgo gen module %s %s' instead.\n", domainName, layer)
 		return
 	}
 
