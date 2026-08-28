@@ -10,6 +10,7 @@ go through it rather than hand-written boilerplate.
 {{if .UseObs}}- Observability: github.com/goleggo/observer (slog + OpenTelemetry){{end}}
 {{if .UseWeb}}- Server-rendered UI: templ + htmx + Tailwind CSS (internal/webassets, internal/view){{end}}
 {{if and .MessageBroker (ne .MessageBroker "direct")}}- Messaging: {{.MessageBroker}} ({{.BrokerBackend}}){{end}}
+{{if .UseConfigSource}}- Config source: mounted JSON file, read once at startup via pkg/configsource.Load[T]{{end}}
 {{if .Domains}}
 ## Current {{if eq .Architecture "hexagonal"}}modules{{else}}domains{{end}}
 
@@ -91,3 +92,8 @@ Compose a server-rendered page from multiple domains' data:
 - To change generated boilerplate project-wide, add overrides under
   templates/<router>/<name>.tmpl or templates/<name>.tmpl instead of editing
   already-generated files.
+- If templates/domain_spec.json exists in this project, it fully replaces
+  `justgo gen <domain>`/`justgo gen <layer> <domain>`'s built-in layer set
+  with the layers listed there (see justgo/README.md's "Custom Architecture
+  Overrides" section) — check for it before assuming the Standard layer names
+  above apply.

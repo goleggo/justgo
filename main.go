@@ -24,15 +24,16 @@ var defaultStructureHexagonal string
 var templatesFS embed.FS
 
 type JustGoConfig struct {
-	ProjectName   string `json:"projectName"`
-	Router        string `json:"router"`
-	UseDB         bool   `json:"useDB"`
-	DBEngine      string `json:"dbEngine"`
-	UseObs        bool   `json:"useObs"`
-	Architecture  string `json:"architecture"`
-	MessageBroker string `json:"messageBroker"`
-	BrokerBackend string `json:"brokerBackend"`
-	UseWeb        bool   `json:"useWeb"`
+	ProjectName     string `json:"projectName"`
+	Router          string `json:"router"`
+	UseDB           bool   `json:"useDB"`
+	DBEngine        string `json:"dbEngine"`
+	UseObs          bool   `json:"useObs"`
+	Architecture    string `json:"architecture"`
+	MessageBroker   string `json:"messageBroker"`
+	BrokerBackend   string `json:"brokerBackend"`
+	UseWeb          bool   `json:"useWeb"`
+	UseConfigSource bool   `json:"useConfigSource"`
 }
 
 func readTemplateContent(router, name string) (string, error) {
@@ -98,28 +99,102 @@ func loadProjectConfig(root string) (*JustGoConfig, error) {
 	return &cfg, nil
 }
 
+// loadDomainSpec looks for a local override-pack-owned
+// templates/domain_spec.json (relative to the current working directory,
+// same as readTemplateContent's local lookups). Returns nil, nil when the
+// file doesn't exist so callers fall back to their built-in Standard or
+// Hexagonal behavior unchanged.
+func loadDomainSpec() (*DomainSpec, error) {
+	path := filepath.Join("templates", "domain_spec.json")
+	content, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var spec DomainSpec
+	if err := json.Unmarshal(content, &spec); err != nil {
+		return nil, fmt.Errorf("invalid templates/domain_spec.json: %w", err)
+	}
+	return &spec, nil
+}
+
+// renderTemplateString executes a small inline text/template string (used
+// for domain_spec.json's `dest`/`importLine`/`wireLines` fields) against
+// data, returning the rendered result.
+func renderTemplateString(tmplStr string, data any) (string, error) {
+	t, err := template.New("inline").Parse(tmplStr)
+	if err != nil {
+		return "", err
+	}
+	var out strings.Builder
+	if err := t.Execute(&out, data); err != nil {
+		return "", err
+	}
+	return out.String(), nil
+}
+
 type ProjectConfig struct {
-	ProjectName   string
-	ModulePath    string
-	Router        string
-	UseDB         bool
-	DBEngine      string
-	UseObs        bool
-	Architecture  string
-	MessageBroker string
-	BrokerBackend string
-	UseWeb        bool
-	Domains       []string
+	ProjectName     string
+	ModulePath      string
+	Router          string
+	UseDB           bool
+	DBEngine        string
+	UseObs          bool
+	Architecture    string
+	MessageBroker   string
+	BrokerBackend   string
+	UseWeb          bool
+	UseConfigSource bool
+	Domains         []string
 }
 
 type DomainConfig struct {
-	ProjectName string
-	ModulePath  string
-	DomainName  string
-	DomainCamel string
-	DomainLower string
-	UseDB       bool
-	UseWeb      bool
+	ProjectName     string
+	ModulePath      string
+	DomainName      string
+	DomainCamel     string
+	DomainLower     string
+	UseDB           bool
+	UseWeb          bool
+	UseConfigSource bool
+}
+
+// DomainSpecLayer is one file an override pack's templates/domain_spec.json
+// asks `justgo gen <domain>` to generate: which template renders it and
+// where it lands, relative to the project root. Dest is a text/template
+// string executed against DomainConfig (e.g. "internal/{{.DomainLower}}/domain/entity/{{.DomainLower}}.go").
+type DomainSpecLayer struct {
+	ID                   string `json:"id"`
+	Template             string `json:"template"`
+	Dest                 string `json:"dest"`
+	RequiresConfigSource bool   `json:"requiresConfigSource,omitempty"`
+}
+
+// DomainSpecWiring describes how to splice a newly generated domain into the
+// project's composition root. ImportLine/WireLines are text/template strings
+// executed against domainSpecWiringData (DomainConfig plus RouterVar) and
+// fed to the existing injectMarkers, which already walks the whole project
+// tree for `// [justgo:imports]`/`// [justgo:wire]` markers regardless of
+// which file they live in — so an override pack's own composition-root
+// template (e.g. internal/server/router.go) just needs to contain those
+// markers wherever it wants a new domain wired in.
+type DomainSpecWiring struct {
+	ImportLine string   `json:"importLine"`
+	WireLines  []string `json:"wireLines"`
+}
+
+// DomainSpec is an override pack's replacement for justgo's built-in
+// Standard-architecture domain generation: `templates/domain_spec.json`,
+// resolved only from a local project override (never embedded — this is
+// exclusively an override-pack mechanism). When present, `justgo gen
+// <domain>` and `justgo gen <layer> <domain>` generate exactly the layers
+// listed here instead of the hardcoded model/repository/usecase/handler
+// set, regardless of the project's `architecture` setting.
+type DomainSpec struct {
+	Layers []DomainSpecLayer `json:"layers"`
+	Wiring DomainSpecWiring  `json:"wiring"`
 }
 
 // CompositeFromDomain carries one --from= source domain's template data for
@@ -223,6 +298,10 @@ func showHelp() {
 	fmt.Println("  model, repository, usecase, handler, init, routes, view")
 	fmt.Println("\nSupported Layers (Hexagonal architecture, via 'gen module <name> <layer>'):")
 	fmt.Println("  public, ports, service, repository, handler, factory, wiring")
+	fmt.Println("\nCustom Architecture Overrides:")
+	fmt.Println("  If templates/domain_spec.json exists, 'gen <domain>'/'gen <layer> <domain>'")
+	fmt.Println("  generate exactly the layers it lists instead of the Standard set above —")
+	fmt.Println("  see justgo/README.md's \"Custom Architecture Overrides\" section.")
 	fmt.Println("\nHandler Append Options:")
 	fmt.Println("  --method=<METHOD>           HTTP Method (e.g. GET, POST, PUT, DELETE) [default: GET]")
 	fmt.Println("  --path=<PATH>               Route path [default: /<domain>/<action>]")
@@ -476,6 +555,18 @@ func runNewProjectFlow() {
 		}
 	}
 
+	// 4.9 Prompt Config-File Data Source
+	var useConfigSource bool
+	fmt.Println("Config Source:")
+	fmt.Println("  1. None (default)")
+	fmt.Println("  2. Mounted JSON File (e.g. a Kubernetes ConfigMap, read once at startup)")
+	fmt.Print("Enter choice [1-2]: ")
+	inputConfigSource, _ := reader.ReadString('\n')
+	configSourceChoice := strings.TrimSpace(inputConfigSource)
+	if configSourceChoice == "2" {
+		useConfigSource = true
+	}
+
 	// 5. Prompt Dependencies
 	fmt.Print("Enter Dependencies (space-separated, e.g. github.com/joho/godotenv): ")
 	inputDeps, _ := reader.ReadString('\n')
@@ -521,6 +612,9 @@ func runNewProjectFlow() {
 	if useWeb {
 		fmt.Println("  - Server UI    : Enabled (templ + htmx + Tailwind)")
 	}
+	if useConfigSource {
+		fmt.Println("  - Config Source: Mounted JSON File")
+	}
 	if len(dependencies) > 0 {
 		fmt.Printf("  - Dependencies : %s\n", strings.Join(dependencies, ", "))
 	} else {
@@ -537,7 +631,7 @@ func runNewProjectFlow() {
 
 	// 7. Generate Project
 	fmt.Printf("\nGenerating project '%s'...\n", projectName)
-	err := generateProject(projectName, goVersion, router, useDB, dbEngine, useObs, architecture, messageBroker, brokerBackend, useWeb, dependencies)
+	err := generateProject(projectName, goVersion, router, useDB, dbEngine, useObs, architecture, messageBroker, brokerBackend, useWeb, useConfigSource, dependencies)
 	if err != nil {
 		fmt.Printf("Error generating project: %v\n", err)
 		return
@@ -555,6 +649,160 @@ func runNewProjectFlow() {
 	fmt.Println("==================================================")
 }
 
+// runGenDomainSpecFlow generates every layer listed in an override pack's
+// templates/domain_spec.json for one domain, then wires it up via the
+// spec's Wiring section. This is the override-pack analog of
+// runGenModuleFlow/runGenHexModuleFlow — same generation model, but the
+// file list and wiring call are entirely data-driven instead of hardcoded.
+func runGenDomainSpecFlow(spec *DomainSpec, root, modulePath, projectName, router, domainName string, useDB, useConfigSource bool) {
+	fmt.Printf("Detected project '%s' (module: '%s', router: '%s') at: %s\n", projectName, modulePath, router, root)
+	fmt.Printf("Generating domain '%s' from templates/domain_spec.json...\n", domainName)
+
+	dcfg := DomainConfig{
+		ProjectName:     projectName,
+		ModulePath:      modulePath,
+		DomainName:      domainName,
+		DomainCamel:     toCamelCase(domainName),
+		DomainLower:     domainName,
+		UseDB:           useDB,
+		UseConfigSource: useConfigSource,
+	}
+
+	for _, layer := range spec.Layers {
+		if layer.RequiresConfigSource && !useConfigSource {
+			continue
+		}
+		if err := writeDomainSpecLayer(root, router, layer, dcfg); err != nil {
+			fmt.Printf("Error generating layer '%s': %v\n", layer.ID, err)
+			return
+		}
+	}
+
+	fmt.Println("Wiring up routes and imports...")
+	if err := injectDomainSpecWiring(root, spec.Wiring, router, dcfg); err != nil {
+		fmt.Printf("Error wiring up: %v\n", err)
+		return
+	}
+
+	fmt.Println("Running go mod tidy...")
+	cmdTidy := exec.Command("go", "mod", "tidy")
+	cmdTidy.Dir = root
+	_ = cmdTidy.Run()
+
+	fmt.Println("Done! Domain generated from templates/domain_spec.json and wired up successfully.")
+}
+
+// runGranularDomainSpecFlow regenerates a single named layer of an
+// already-generated domain_spec.json-driven domain — the override-pack
+// analog of runGranularHexGenFlow. Handler-action-append (`gen handler
+// <domain> <action>`) is not supported for custom specs in v1: an override
+// pack's HTTP layer shape is arbitrary, so there's no safe generic stub to
+// append the way appendHandlerEndpoint/appendHexHandlerEndpoint do for
+// justgo's two built-in architectures.
+func runGranularDomainSpecFlow(spec *DomainSpec, root, modulePath, projectName, router, domainName, layerID string, useDB, useConfigSource bool) {
+	var target *DomainSpecLayer
+	for _, l := range spec.Layers {
+		if l.ID == layerID {
+			target = &l
+			break
+		}
+	}
+	if target == nil {
+		var ids []string
+		for _, l := range spec.Layers {
+			ids = append(ids, l.ID)
+		}
+		fmt.Printf("Error: unknown layer '%s'. Layers defined in templates/domain_spec.json: %s\n", layerID, strings.Join(ids, ", "))
+		return
+	}
+	if target.RequiresConfigSource && !useConfigSource {
+		fmt.Printf("Error: layer '%s' requires Config Source to be enabled for this project (UseConfigSource in .justgo.json).\n", layerID)
+		return
+	}
+
+	dcfg := DomainConfig{
+		ProjectName:     projectName,
+		ModulePath:      modulePath,
+		DomainName:      domainName,
+		DomainCamel:     toCamelCase(domainName),
+		DomainLower:     domainName,
+		UseDB:           useDB,
+		UseConfigSource: useConfigSource,
+	}
+
+	if err := writeDomainSpecLayer(root, router, *target, dcfg); err != nil {
+		fmt.Printf("Error generating layer '%s': %v\n", layerID, err)
+		return
+	}
+}
+
+// writeDomainSpecLayer renders one DomainSpecLayer's dest path and template
+// content against dcfg and writes the result under root.
+func writeDomainSpecLayer(root, router string, layer DomainSpecLayer, dcfg DomainConfig) error {
+	destPath, err := renderTemplateString(layer.Dest, dcfg)
+	if err != nil {
+		return fmt.Errorf("invalid dest template: %w", err)
+	}
+	tmplContent, err := readTemplateContent(router, layer.Template)
+	if err != nil {
+		return fmt.Errorf("loading template %s: %w", layer.Template, err)
+	}
+	fullPath := filepath.Join(root, destPath)
+	if err := os.MkdirAll(filepath.Dir(fullPath), 0755); err != nil {
+		return fmt.Errorf("creating dir for %s: %w", destPath, err)
+	}
+	if err := writeTemplate(fullPath, tmplContent, dcfg); err != nil {
+		return fmt.Errorf("writing %s: %w", destPath, err)
+	}
+	fmt.Printf("Created: %s\n", destPath)
+	return nil
+}
+
+// domainSpecWiringData is the template data available to a domain_spec.json
+// Wiring section's importLine/wireLines strings: everything in DomainConfig
+// plus RouterVar (the local variable name the project's chosen router binds
+// its engine/mux to — "r" for gin, "app" for fiber, "mux" for std, matching
+// injectCodegenMarkers/injectHexModuleMarkers's convention).
+type domainSpecWiringData struct {
+	DomainConfig
+	RouterVar string
+}
+
+// injectDomainSpecWiring renders a domain_spec.json Wiring section for one
+// domain and splices it in via the existing injectMarkers — which already
+// walks the whole project tree for `// [justgo:imports]`/`// [justgo:wire]`
+// markers regardless of file location, so no separate marker-file-lookup
+// mechanism is needed here: an override pack's own composition-root
+// template just needs to contain those markers.
+func injectDomainSpecWiring(root string, wiring DomainSpecWiring, router string, dcfg DomainConfig) error {
+	var routerVar string
+	switch router {
+	case "gin":
+		routerVar = "r"
+	case "fiber":
+		routerVar = "app"
+	default:
+		routerVar = "mux"
+	}
+	wd := domainSpecWiringData{DomainConfig: dcfg, RouterVar: routerVar}
+
+	importLine, err := renderTemplateString(wiring.ImportLine, wd)
+	if err != nil {
+		return fmt.Errorf("invalid wiring.importLine template: %w", err)
+	}
+
+	var wireLines []string
+	for _, w := range wiring.WireLines {
+		rendered, err := renderTemplateString(w, wd)
+		if err != nil {
+			return fmt.Errorf("invalid wiring.wireLines template: %w", err)
+		}
+		wireLines = append(wireLines, rendered)
+	}
+
+	return injectMarkers(root, []string{importLine}, wireLines)
+}
+
 func runGenModuleFlow(domainName string) {
 	domainName = strings.ToLower(strings.TrimSpace(domainName))
 	if domainName == "" {
@@ -570,14 +818,29 @@ func runGenModuleFlow(domainName string) {
 
 	router := "gin" // fallback default
 	useDB := false
+	useConfigSource := false
 	architecture := "standard"
 	if cfg, err := loadProjectConfig(root); err == nil {
 		router = cfg.Router
 		useDB = cfg.UseDB
+		useConfigSource = cfg.UseConfigSource
 		if cfg.Architecture != "" {
 			architecture = cfg.Architecture
 		}
 	}
+
+	// An override pack's templates/domain_spec.json takes priority over the
+	// built-in Standard/Hexagonal choice entirely — see loadDomainSpec.
+	spec, err := loadDomainSpec()
+	if err != nil {
+		fmt.Printf("Error: %v\n", err)
+		return
+	}
+	if spec != nil {
+		runGenDomainSpecFlow(spec, root, modulePath, projectName, router, domainName, useDB, useConfigSource)
+		return
+	}
+
 	if architecture == "hexagonal" {
 		fmt.Println("Error: this project uses Modular Monolith (Hexagonal) architecture, not Standard Clean Architecture.")
 		fmt.Printf("Use 'justgo gen module %s' instead.\n", domainName)
@@ -793,6 +1056,7 @@ func runAgentsFlow(extraArgs []string) {
 	messageBroker := ""
 	brokerBackend := ""
 	useWeb := false
+	useConfigSource := false
 	if cfg, err := loadProjectConfig(root); err == nil {
 		router = cfg.Router
 		useDB = cfg.UseDB
@@ -804,6 +1068,7 @@ func runAgentsFlow(extraArgs []string) {
 		messageBroker = cfg.MessageBroker
 		brokerBackend = cfg.BrokerBackend
 		useWeb = cfg.UseWeb
+		useConfigSource = cfg.UseConfigSource
 	}
 
 	fmt.Printf("Detected project '%s' (module: '%s', router: '%s') at: %s\n", projectName, modulePath, router, root)
@@ -874,17 +1139,18 @@ func runAgentsFlow(extraArgs []string) {
 	}
 
 	config := ProjectConfig{
-		ProjectName:   projectName,
-		ModulePath:    modulePath,
-		Router:        router,
-		UseDB:         useDB,
-		DBEngine:      dbEngine,
-		UseObs:        useObs,
-		Architecture:  architecture,
-		MessageBroker: messageBroker,
-		BrokerBackend: brokerBackend,
-		Domains:       detectExistingDomains(root, architecture),
-		UseWeb:        useWeb,
+		ProjectName:     projectName,
+		ModulePath:      modulePath,
+		Router:          router,
+		UseDB:           useDB,
+		DBEngine:        dbEngine,
+		UseObs:          useObs,
+		Architecture:    architecture,
+		MessageBroker:   messageBroker,
+		BrokerBackend:   brokerBackend,
+		Domains:         detectExistingDomains(root, architecture),
+		UseWeb:          useWeb,
+		UseConfigSource: useConfigSource,
 	}
 
 	if selected["agents"] {
@@ -1655,7 +1921,7 @@ func runTemplGenerate(projectDir string) {
 	}
 }
 
-func generateProject(projectName, goVersion, router string, useDB bool, dbEngine string, useObs bool, architecture, messageBroker, brokerBackend string, useWeb bool, dependencies []string) error {
+func generateProject(projectName, goVersion, router string, useDB bool, dbEngine string, useObs bool, architecture, messageBroker, brokerBackend string, useWeb, useConfigSource bool, dependencies []string) error {
 	projectDir := filepath.Join(".", projectName)
 	if err := os.MkdirAll(projectDir, 0755); err != nil {
 		return fmt.Errorf("failed to create root dir: %w", err)
@@ -1665,15 +1931,16 @@ func generateProject(projectName, goVersion, router string, useDB bool, dbEngine
 
 	// Save config
 	cfg := JustGoConfig{
-		ProjectName:   projectName,
-		Router:        router,
-		UseDB:         useDB,
-		DBEngine:      dbEngine,
-		UseObs:        useObs,
-		Architecture:  architecture,
-		MessageBroker: messageBroker,
-		BrokerBackend: brokerBackend,
-		UseWeb:        useWeb,
+		ProjectName:     projectName,
+		Router:          router,
+		UseDB:           useDB,
+		DBEngine:        dbEngine,
+		UseObs:          useObs,
+		Architecture:    architecture,
+		MessageBroker:   messageBroker,
+		BrokerBackend:   brokerBackend,
+		UseWeb:          useWeb,
+		UseConfigSource: useConfigSource,
 	}
 	cfgBytes, err := json.MarshalIndent(cfg, "", "  ")
 	if err == nil {
@@ -1681,16 +1948,17 @@ func generateProject(projectName, goVersion, router string, useDB bool, dbEngine
 	}
 
 	projConfig := ProjectConfig{
-		ProjectName:   projectName,
-		ModulePath:    projectName,
-		Router:        router,
-		UseDB:         useDB,
-		DBEngine:      dbEngine,
-		UseObs:        useObs,
-		Architecture:  architecture,
-		MessageBroker: messageBroker,
-		BrokerBackend: brokerBackend,
-		UseWeb:        useWeb,
+		ProjectName:     projectName,
+		ModulePath:      projectName,
+		Router:          router,
+		UseDB:           useDB,
+		DBEngine:        dbEngine,
+		UseObs:          useObs,
+		Architecture:    architecture,
+		MessageBroker:   messageBroker,
+		BrokerBackend:   brokerBackend,
+		UseWeb:          useWeb,
+		UseConfigSource: useConfigSource,
 	}
 
 	// Create internal/config/ config.go file and .env file
@@ -1828,9 +2096,38 @@ func generateProject(projectName, goVersion, router string, useDB bool, dbEngine
 		}
 	}
 
+	// Scaffold the generic config-file data source helper (e.g. for a JSON
+	// file mounted from a Kubernetes ConfigMap, read once at startup).
+	// Composable with useDB — a service can have both.
+	if useConfigSource {
+		csDir := filepath.Join(projectDir, "pkg", "configsource")
+		if err := os.MkdirAll(csDir, 0755); err != nil {
+			return fmt.Errorf("failed to create configsource dir: %w", err)
+		}
+		csTmpl, err := readTemplateContent(router, "configsource")
+		if err == nil {
+			if err := writeTemplate(filepath.Join(csDir, "config_source.go"), csTmpl, projConfig); err != nil {
+				return err
+			}
+		}
+	}
+
 	structureText := defaultStructure
 	if isHexagonal {
 		structureText = defaultStructureHexagonal
+	}
+	// Overridable top-level skeleton: an override pack's local
+	// templates/structure.txt (or templates/structure_hexagonal.txt) takes
+	// priority over justgo's embedded defaults, same local-then-embedded
+	// resolution order as everything else — lets an override pack pre-create
+	// its own top-level dirs (e.g. internal/shared/, internal/server/, _mock/)
+	// before any domain exists.
+	overrideStructureName := "structure.txt"
+	if isHexagonal {
+		overrideStructureName = "structure_hexagonal.txt"
+	}
+	if localStructure, err := os.ReadFile(filepath.Join("templates", overrideStructureName)); err == nil {
+		structureText = string(localStructure)
 	}
 	lines := strings.Split(structureText, "\n")
 
@@ -2270,13 +2567,27 @@ func runGranularGenFlow(layer string, domainName string, extraArgs []string) {
 
 	router := "gin"
 	useDB := false
+	useConfigSource := false
 	architecture := "standard"
 	if cfg, err := loadProjectConfig(root); err == nil {
 		router = cfg.Router
 		useDB = cfg.UseDB
+		useConfigSource = cfg.UseConfigSource
 		if cfg.Architecture != "" {
 			architecture = cfg.Architecture
 		}
+	}
+
+	// An override pack's templates/domain_spec.json takes priority over the
+	// built-in Standard/Hexagonal choice entirely — see loadDomainSpec.
+	spec, err := loadDomainSpec()
+	if err != nil {
+		fmt.Printf("Error: %v\n", err)
+		return
+	}
+	if spec != nil {
+		runGranularDomainSpecFlow(spec, root, modulePath, projectName, router, domainName, layer, useDB, useConfigSource)
+		return
 	}
 
 	if layer == "view" {

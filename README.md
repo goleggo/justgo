@@ -265,3 +265,53 @@ You can use Go's `text/template` syntax inside these templates. The templates re
 *   `.UseWeb`: True if the Server-Rendered UI toggle is enabled (Standard Clean Architecture only).
 
 The `hex_*` templates additionally receive per-module fields when rendered via `justgo gen module`: `.ModuleName` (lowercase), `.ModuleCamel` (CamelCase), and `.ModulePath` (the project's Go module path). The `composite_*` templates instead receive `.Name`/`.NameCamel` (the composite view's own name) and `.FromDomains` (a list of `{Name, Camel, ModelPkg}` for each `--from` domain) when rendered via `justgo gen view <name> --from=...`. `web_htmx.min.js` is copied byte-for-byte, not passed through `text/template` — override it only with another verbatim htmx build, not a `.tmpl` file.
+
+## Custom Architecture Overrides
+
+Per-file template overrides (above) restyle individual generated files, but can't rename or reshape the *directory layout* — Standard is always `internal/<domain>/{model,repository,usecase,handler}`, Hexagonal is always `modules/<name>/{internal/{ports,service,adapter},factory,module}`. If your organization uses a structurally different convention (e.g. a domain-based Hexagonal shape with `port/{inbound,outbound}`, `domain/{entity,valueobject,dto,mapper}`, `application/usecase`, `infrastructure/{http,...}` per domain), two additional override files let you express that as an **override pack** — a `templates/` folder your organization owns and versions separately from justgo itself.
+
+### 1. `templates/structure.txt` / `templates/structure_hexagonal.txt`
+
+Overrides the top-level skeleton `justgo new` scaffolds (`cmd/`, `configs/`, `deployments/`, `docs/`, `internal/`-or-`modules/`, `pkg/`, `env.example`), checked in the directory you run `justgo new` from, same local-then-embedded resolution order as everything else. Use this to pre-create dirs your domain generation will populate later (e.g. `internal/shared/`, `internal/server/`, `_mock/`). Uses the same ASCII-tree format as justgo's embedded `default_structure.txt` / `default_structure_hexagonal.txt` — copy one of those as a starting point.
+
+**This alone does not reshape what `justgo gen <domain>` generates** — that's driven by `domain_spec.json` below.
+
+### 2. `templates/domain_spec.json`
+
+Checked inside the generated project (same directory `justgo gen` is run from). When present, it **fully replaces** the built-in Standard layer set for `justgo gen <domain>` and `justgo gen <layer> <domain>` — regardless of the project's `architecture` setting in `.justgo.json`. Absent, both commands behave exactly as documented above.
+
+```json
+{
+  "layers": [
+    {"id": "entity",  "template": "entity",  "dest": "internal/{{.DomainLower}}/domain/entity/{{.DomainLower}}.go"},
+    {"id": "usecase", "template": "usecase", "dest": "internal/{{.DomainLower}}/application/usecase/{{.DomainLower}}.go"},
+    {"id": "http",    "template": "http_init", "dest": "internal/{{.DomainLower}}/infrastructure/http/init.go"},
+    {"id": "jsonfile_repo", "template": "jsonfile_repo", "dest": "internal/{{.DomainLower}}/infrastructure/jsonfile/init.go", "requiresConfigSource": true}
+  ],
+  "wiring": {
+    "importLine": "\t{{.DomainLower}}http \"{{.ModulePath}}/internal/{{.DomainLower}}/infrastructure/http\"",
+    "wireLines": [
+      "\t{{.DomainLower}}Handler := {{.DomainLower}}http.New()",
+      "\t{{.RouterVar}}.HandleFunc(\"GET /{{.DomainLower}}\", {{.DomainLower}}Handler.Get)"
+    ]
+  }
+}
+```
+
+- **`layers`**: each entry's `template` is looked up via the normal `readTemplateContent` resolution (so the layer's own content lives in an ordinary `templates/<template>.tmpl`, written by you), and `dest` is a `text/template` string executed against the same `DomainConfig` fields available to any domain template (`.ProjectName`, `.ModulePath`, `.DomainName`, `.DomainCamel`, `.DomainLower`, `.UseDB`, `.UseWeb`, `.UseConfigSource`). Set `"requiresConfigSource": true` on a layer to skip it unless the project has the Config Source toggle enabled (see below) — useful for a jsonfile-backed repository adapter that only makes sense alongside that toggle.
+- **`wiring`**: `importLine`/`wireLines` are `text/template` strings (same `DomainConfig` fields, plus `.RouterVar` — the local variable your chosen router's engine/mux binds to: `r` for gin, `app` for fiber, `mux` for std) spliced into whichever file(s) in the project contain the existing `// [justgo:imports]` / `// [justgo:wire]` markers — this already works for *any* file, not just `cmd/<project>/main.go`, so point your own composition-root template (e.g. `internal/server/router.go`) at those markers and wiring lands there.
+- **Granular regen**: `justgo gen <layer> <domain>` regenerates just that one layer (matched by `id`) once the domain already exists. Handler-action-append (`justgo gen handler <domain> <action>`) is **not** supported for custom specs — an override pack's HTTP layer shape is arbitrary, so there's no safe generic stub to append; wire new actions by hand or extend your own `http` template.
+
+### 3. Config Source toggle
+
+`justgo new` offers a "Config Source: None / Mounted JSON File" prompt (`UseConfigSource` in `.justgo.json`/`ProjectConfig`/`DomainConfig`), independent of architecture and composable with the DB toggle. When enabled, it scaffolds `pkg/configsource/config_source.go`:
+
+```go
+func Load[T any](path string) (T, error)
+```
+
+reading a path from the `CONFIG_PATH` env var (default `./configs/config.json`, wired into `internal/config/config.go` as `Config.ConfigSourcePath`) and unmarshalling its JSON into a typed struct — called once at startup (e.g. for a file mounted from a Kubernetes ConfigMap). There is no hot-reload or file-watching in v1; a changed file requires a restart to pick up.
+
+### Out of scope
+
+The override pack's actual templates/domain_spec.json content is yours to own and version outside this repo — justgo only provides the mechanism. Also out of scope: Kubernetes client-go ConfigMap watching, config hot-reload, and Makefile mock-target injection (add `mockgen` targets by hand, same as any other generated boilerplate you customize).

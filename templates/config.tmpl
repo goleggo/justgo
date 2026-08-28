@@ -22,6 +22,9 @@ type Config struct {
 	{{if eq .MessageBroker "watermill"}}
 	BrokerURL string
 	{{end}}
+	{{if .UseConfigSource}}
+	ConfigSourcePath string
+	{{end}}
 }
 
 func Load() *Config {
@@ -86,6 +89,13 @@ func Load() *Config {
 	}
 	{{end}}
 
+	{{if .UseConfigSource}}
+	configSourcePath := os.Getenv("CONFIG_PATH")
+	if configSourcePath == "" {
+		configSourcePath = "./configs/config.json"
+	}
+	{{end}}
+
 	return &Config{
 		Port:        port,
 		Env:         env,
@@ -100,6 +110,9 @@ func Load() *Config {
 		{{end}}
 		{{if eq .MessageBroker "watermill"}}
 		BrokerURL: brokerURL,
+		{{end}}
+		{{if .UseConfigSource}}
+		ConfigSourcePath: configSourcePath,
 		{{end}}
 	}
 }

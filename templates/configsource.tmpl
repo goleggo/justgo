@@ -1,0 +1,26 @@
+package configsource
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+)
+
+// Load reads path and unmarshals its JSON contents into a new T. Intended to
+// be called once at startup — e.g. for a config file mounted from a
+// Kubernetes ConfigMap. It does not watch the file for changes; if the
+// underlying file is updated, the process must be restarted to pick it up.
+func Load[T any](path string) (T, error) {
+	var result T
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return result, fmt.Errorf("configsource: failed to read %s: %w", path, err)
+	}
+
+	if err := json.Unmarshal(data, &result); err != nil {
+		return result, fmt.Errorf("configsource: failed to decode %s: %w", path, err)
+	}
+
+	return result, nil
+}
