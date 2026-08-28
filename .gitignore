@@ -27,3 +27,6 @@ go.work
 .DS_Store
 
 justgo
+
+# subagent-driven-development scratch workspace
+.superpowers/
