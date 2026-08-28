@@ -34,6 +34,7 @@ type JustGoConfig struct {
 	BrokerBackend   string `json:"brokerBackend"`
 	UseWeb          bool   `json:"useWeb"`
 	UseConfigSource bool   `json:"useConfigSource"`
+	UseESB          bool   `json:"useESB"`
 }
 
 func readTemplateContent(router, name string) (string, error) {
@@ -147,6 +148,7 @@ type ProjectConfig struct {
 	BrokerBackend   string
 	UseWeb          bool
 	UseConfigSource bool
+	UseESB          bool
 	Domains         []string
 }
 
@@ -159,6 +161,7 @@ type DomainConfig struct {
 	UseDB           bool
 	UseWeb          bool
 	UseConfigSource bool
+	UseESB          bool
 }
 
 // DomainSpecLayer is one file an override pack's templates/domain_spec.json
@@ -170,6 +173,7 @@ type DomainSpecLayer struct {
 	Template             string `json:"template"`
 	Dest                 string `json:"dest"`
 	RequiresConfigSource bool   `json:"requiresConfigSource,omitempty"`
+	RequiresDB           bool   `json:"requiresDB,omitempty"`
 }
 
 // DomainSpecWiring describes how to splice a newly generated domain into the
@@ -567,6 +571,15 @@ func runNewProjectFlow() {
 		useConfigSource = true
 	}
 
+	// 4.95 Prompt ESB Client Inclusion
+	var useESB bool
+	fmt.Print("Include ESB (Enterprise Service Bus) client package? (Y/n): ")
+	inputESB, _ := reader.ReadString('\n')
+	esbChoice := strings.ToLower(strings.TrimSpace(inputESB))
+	if esbChoice == "" || esbChoice == "y" || esbChoice == "yes" {
+		useESB = true
+	}
+
 	// 5. Prompt Dependencies
 	fmt.Print("Enter Dependencies (space-separated, e.g. github.com/joho/godotenv): ")
 	inputDeps, _ := reader.ReadString('\n')
@@ -615,6 +628,9 @@ func runNewProjectFlow() {
 	if useConfigSource {
 		fmt.Println("  - Config Source: Mounted JSON File")
 	}
+	if useESB {
+		fmt.Println("  - ESB Client  : Enabled")
+	}
 	if len(dependencies) > 0 {
 		fmt.Printf("  - Dependencies : %s\n", strings.Join(dependencies, ", "))
 	} else {
@@ -631,7 +647,7 @@ func runNewProjectFlow() {
 
 	// 7. Generate Project
 	fmt.Printf("\nGenerating project '%s'...\n", projectName)
-	err := generateProject(projectName, goVersion, router, useDB, dbEngine, useObs, architecture, messageBroker, brokerBackend, useWeb, useConfigSource, dependencies)
+	err := generateProject(projectName, goVersion, router, useDB, dbEngine, useObs, architecture, messageBroker, brokerBackend, useWeb, useConfigSource, useESB, dependencies)
 	if err != nil {
 		fmt.Printf("Error generating project: %v\n", err)
 		return
@@ -654,7 +670,7 @@ func runNewProjectFlow() {
 // spec's Wiring section. This is the override-pack analog of
 // runGenModuleFlow/runGenHexModuleFlow — same generation model, but the
 // file list and wiring call are entirely data-driven instead of hardcoded.
-func runGenDomainSpecFlow(spec *DomainSpec, root, modulePath, projectName, router, domainName string, useDB, useConfigSource bool) {
+func runGenDomainSpecFlow(spec *DomainSpec, root, modulePath, projectName, router, domainName string, useDB, useConfigSource, useESB bool) {
 	fmt.Printf("Detected project '%s' (module: '%s', router: '%s') at: %s\n", projectName, modulePath, router, root)
 	fmt.Printf("Generating domain '%s' from templates/domain_spec.json...\n", domainName)
 
@@ -666,10 +682,14 @@ func runGenDomainSpecFlow(spec *DomainSpec, root, modulePath, projectName, route
 		DomainLower:     domainName,
 		UseDB:           useDB,
 		UseConfigSource: useConfigSource,
+		UseESB:          useESB,
 	}
 
 	for _, layer := range spec.Layers {
 		if layer.RequiresConfigSource && !useConfigSource {
+			continue
+		}
+		if layer.RequiresDB && !useDB {
 			continue
 		}
 		if err := writeDomainSpecLayer(root, router, layer, dcfg); err != nil {
@@ -699,7 +719,7 @@ func runGenDomainSpecFlow(spec *DomainSpec, root, modulePath, projectName, route
 // pack's HTTP layer shape is arbitrary, so there's no safe generic stub to
 // append the way appendHandlerEndpoint/appendHexHandlerEndpoint do for
 // justgo's two built-in architectures.
-func runGranularDomainSpecFlow(spec *DomainSpec, root, modulePath, projectName, router, domainName, layerID string, useDB, useConfigSource bool) {
+func runGranularDomainSpecFlow(spec *DomainSpec, root, modulePath, projectName, router, domainName, layerID string, useDB, useConfigSource, useESB bool) {
 	var target *DomainSpecLayer
 	for _, l := range spec.Layers {
 		if l.ID == layerID {
@@ -719,6 +739,10 @@ func runGranularDomainSpecFlow(spec *DomainSpec, root, modulePath, projectName, 
 		fmt.Printf("Error: layer '%s' requires Config Source to be enabled for this project (UseConfigSource in .justgo.json).\n", layerID)
 		return
 	}
+	if target.RequiresDB && !useDB {
+		fmt.Printf("Error: layer '%s' requires Database Scaffolding to be enabled for this project (UseDB in .justgo.json).\n", layerID)
+		return
+	}
 
 	dcfg := DomainConfig{
 		ProjectName:     projectName,
@@ -728,6 +752,7 @@ func runGranularDomainSpecFlow(spec *DomainSpec, root, modulePath, projectName, 
 		DomainLower:     domainName,
 		UseDB:           useDB,
 		UseConfigSource: useConfigSource,
+		UseESB:          useESB,
 	}
 
 	if err := writeDomainSpecLayer(root, router, *target, dcfg); err != nil {
@@ -819,11 +844,13 @@ func runGenModuleFlow(domainName string) {
 	router := "gin" // fallback default
 	useDB := false
 	useConfigSource := false
+	useESB := false
 	architecture := "standard"
 	if cfg, err := loadProjectConfig(root); err == nil {
 		router = cfg.Router
 		useDB = cfg.UseDB
 		useConfigSource = cfg.UseConfigSource
+		useESB = cfg.UseESB
 		if cfg.Architecture != "" {
 			architecture = cfg.Architecture
 		}
@@ -837,7 +864,7 @@ func runGenModuleFlow(domainName string) {
 		return
 	}
 	if spec != nil {
-		runGenDomainSpecFlow(spec, root, modulePath, projectName, router, domainName, useDB, useConfigSource)
+		runGenDomainSpecFlow(spec, root, modulePath, projectName, router, domainName, useDB, useConfigSource, useESB)
 		return
 	}
 
@@ -1921,7 +1948,7 @@ func runTemplGenerate(projectDir string) {
 	}
 }
 
-func generateProject(projectName, goVersion, router string, useDB bool, dbEngine string, useObs bool, architecture, messageBroker, brokerBackend string, useWeb, useConfigSource bool, dependencies []string) error {
+func generateProject(projectName, goVersion, router string, useDB bool, dbEngine string, useObs bool, architecture, messageBroker, brokerBackend string, useWeb, useConfigSource, useESB bool, dependencies []string) error {
 	projectDir := filepath.Join(".", projectName)
 	if err := os.MkdirAll(projectDir, 0755); err != nil {
 		return fmt.Errorf("failed to create root dir: %w", err)
@@ -1941,6 +1968,7 @@ func generateProject(projectName, goVersion, router string, useDB bool, dbEngine
 		BrokerBackend:   brokerBackend,
 		UseWeb:          useWeb,
 		UseConfigSource: useConfigSource,
+		UseESB:          useESB,
 	}
 	cfgBytes, err := json.MarshalIndent(cfg, "", "  ")
 	if err == nil {
@@ -1959,6 +1987,7 @@ func generateProject(projectName, goVersion, router string, useDB bool, dbEngine
 		BrokerBackend:   brokerBackend,
 		UseWeb:          useWeb,
 		UseConfigSource: useConfigSource,
+		UseESB:          useESB,
 	}
 
 	// Create internal/config/ config.go file and .env file
@@ -2568,11 +2597,13 @@ func runGranularGenFlow(layer string, domainName string, extraArgs []string) {
 	router := "gin"
 	useDB := false
 	useConfigSource := false
+	useESB := false
 	architecture := "standard"
 	if cfg, err := loadProjectConfig(root); err == nil {
 		router = cfg.Router
 		useDB = cfg.UseDB
 		useConfigSource = cfg.UseConfigSource
+		useESB = cfg.UseESB
 		if cfg.Architecture != "" {
 			architecture = cfg.Architecture
 		}
@@ -2586,7 +2617,7 @@ func runGranularGenFlow(layer string, domainName string, extraArgs []string) {
 		return
 	}
 	if spec != nil {
-		runGranularDomainSpecFlow(spec, root, modulePath, projectName, router, domainName, layer, useDB, useConfigSource)
+		runGranularDomainSpecFlow(spec, root, modulePath, projectName, router, domainName, layer, useDB, useConfigSource, useESB)
 		return
 	}
 
